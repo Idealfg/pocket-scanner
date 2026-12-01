@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <title>Pocket Scanner</title>
+  <meta name="description" content="Scan paper documents to clean PDFs. Everything stays on your phone.">
+  <meta name="theme-color" content="#0f5c57">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Scanner">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- HOME: the current document -->
+  <section id="home" class="screen active">
+    <header class="bar">
+      <h1>Pocket Scanner</h1>
+      <button id="btn-new" class="ghost small" hidden>New</button>
+    </header>
+    <div class="content">
+      <label class="title-field" id="title-wrap" hidden>
+        <span>Document name</span>
+        <input id="doc-title" type="text" autocomplete="off" spellcheck="false">
+      </label>
+      <div id="pages" class="pages"></div>
+      <div id="empty" class="empty">
+        <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M18 8h20l12 12v36H18z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><path d="M38 8v12h12" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><path d="M6 20V8h12M58 20V8H46M6 44v12h12M58 44v12H46" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".55"/></svg>
+        <p><b>Scan a page</b></p>
+        <p class="muted">Put the page on a darker surface, in good light. Then tap <b>Take photo</b>.</p>
+      </div>
+      <div id="install-tip" class="tip" hidden>
+        <b>Put this app on your home screen:</b> tap the Share button
+        <svg class="inline-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 8l5-5 5 5M5 12v8h14v-8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        in Safari, then <b>Add to Home Screen</b>.
+        <button id="tip-close" class="ghost small">OK</button>
+      </div>
+    </div>
+    <footer class="actions">
+      <button id="btn-photos" class="secondary">Photos</button>
+      <button id="btn-camera" class="primary big">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        Take photo
+      </button>
+      <button id="btn-pdf" class="secondary" disabled>Make PDF</button>
+    </footer>
+  </section>
+
+  <!-- CROP: drag the corners -->
+  <section id="crop" class="screen dark">
+    <header class="bar">
+      <button id="crop-cancel" class="ghost small">Cancel</button>
+      <h2 id="crop-msg">Drag the corners to the page edges</h2>
+      <span class="spacer"></span>
+    </header>
+    <div class="stage" id="crop-stage"><canvas id="crop-canvas"></canvas></div>
+    <div class="seg" id="size-seg" role="radiogroup" aria-label="Page size">
+      <button data-size="a4" class="on">A4</button>
+      <button data-size="letter">Letter</button>
+      <button data-size="auto">Fit page</button>
+    </div>
+    <footer class="actions">
+      <button id="crop-full" class="secondary">Whole photo</button>
+      <button id="crop-auto" class="secondary">Auto edges</button>
+      <button id="crop-next" class="primary">Next</button>
+    </footer>
+  </section>
+
+  <!-- EDIT: filters, rotate -->
+  <section id="edit" class="screen dark">
+    <header class="bar">
+      <button id="edit-delete" class="ghost small danger">Delete</button>
+      <h2 id="edit-title">Page 1</h2>
+      <button id="edit-done" class="primary small">Done</button>
+    </header>
+    <div class="stage"><img id="edit-img" alt="Scanned page"></div>
+    <div class="filters" id="filters"></div>
+    <footer class="actions">
+      <button id="edit-crop" class="secondary">Crop</button>
+      <button id="edit-rotate" class="secondary">Rotate</button>
+      <button id="edit-retake" class="secondary">Retake</button>
+    </footer>
+  </section>
+
+  <!-- PDF ready sheet -->
+  <div id="sheet" class="sheet" hidden>
+    <div class="sheet-card">
+      <h3>PDF ready</h3>
+      <p id="sheet-info" class="muted"></p>
+      <button id="sheet-share" class="primary big">Share or save PDF</button>
+      <a id="sheet-download" class="secondary btn-link" download>Download PDF</a>
+      <button id="sheet-close" class="ghost">Close</button>
+    </div>
+  </div>
+
+  <div id="busy" class="busy" hidden><div class="spinner"></div><p id="busy-msg">Working…</p></div>
+  <div id="toast" class="toast" hidden></div>
+
+  <input id="in-camera" type="file" accept="image/*" capture="environment" hidden>
+  <input id="in-photos" type="file" accept="image/*" multiple hidden>
+
+  <script src="vendor/pdf-lib.min.js" defer></script>
+  <script src="pdf-build.js" defer></script>
+  <script src="app.js" type="module"></script>
+</body>
+</html>
