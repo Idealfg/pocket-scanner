@@ -5,7 +5,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ROOT = path.resolve(process.argv[2]);
+const LIVE = process.argv[2].startsWith('http') ? process.argv[2] : null;
+const ROOT = LIVE ? '' : path.resolve(process.argv[2]);
 const PHOTO = path.resolve(process.argv[3]);
 const OUT = path.resolve(process.argv[4]);
 fs.mkdirSync(OUT, { recursive: true });
@@ -18,7 +19,7 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' });
   fs.createReadStream(f).pipe(res);
 }).listen(0);
-const url = `http://localhost:${server.address().port}/`;
+const url = LIVE || `http://localhost:${server.address().port}/`;
 
 const browser = await puppeteer.launch({
   executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true,
