@@ -2,7 +2,7 @@
   "name": "Pocket Scanner",
   "short_name": "Scanner",
   "description": "Scan paper documents to clean PDFs. Everything stays on your phone.",
-  "start_url": "./",
+  "start_url": "index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
