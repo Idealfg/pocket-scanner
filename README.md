@@ -50,6 +50,7 @@ Photos never leave the phone.
 - `node test/run-quality.js 4032 && python3 -I test/score-ocr.py test/out/quality` – blurry-photo text test; Tesseract scores how readable each filter makes the text.
 - `node test/e2e.mjs <app-dir> <photo.jpg> <out-dir>` – full flow in headless Chrome (needs `puppeteer-core`).
 
+- `python3 test/make-shadow-slip.py test/real/slip-original.png test/real/slipshadow && node test/run-shadow.js` – a sharp blue shadow over part of a narrow slip must leave no patch (local only: uses FG's slip, which is not in the repo).
 - `node test/run-clean.js` – pen, finger, handwriting box and eraser removal, plus the book split.
 - `node test/run-flatten.js models/UVDoc_grid.onnx <node_modules>` – curved page with and without flattening.
 - `node test/e2e-stage2.mjs <app-dir> test/out/photos <out-dir>` – clean-up (fake Claude answer), flatten, book, PDF in headless Chrome. Make the photos first with `node test/make-photos.js`.

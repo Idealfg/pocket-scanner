@@ -574,8 +574,19 @@
     // bright for its neighbourhood AND the same colour as the bright pixels around it. A tinted patch
     // then counts as paper and is divided away; a highlighter stroke or a coloured mark differs from its
     // surroundings and stays (FG, 2 Dec 2026: a blue light patch on a till slip survived every filter).
+    // A sharp shadow (a hand or the phone) over part of a narrow slip is smaller than the wide window, so
+    // the shadowed paper is darker than the lit paper next to it and failed the test (FG, 2 Dec 2026: a
+    // blue patch stayed after crop). The test now uses a small window (about 6 mm, still wider than a
+    // letter); the wide window only rejects what is less than half as bright as the paper (black areas).
+    const T = (root.ScanCore && root.ScanCore.TUNE) || {};
+    const near = new cv.Mat();
+    const ks = odd(Math.min(sw, (T.ks ?? 12) * scale));
+    const kernelS = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(ks, ks));
+    cv.dilate(luma, near, kernelS);
+    const nm = near.data;
     const cand = new cv.Mat(sh, sw, cv.CV_32FC1), cd = cand.data32F;
-    for (let i = 0; i < N; i++) cd[i] = ld[i] >= 0.82 * lm[i] && ld[i] > 40 && !(exd && exd[i]) ? 1 : 0;
+    for (let i = 0; i < N; i++) cd[i] = ld[i] >= 0.82 * nm[i] && ld[i] >= (T.dark ?? 0.5) * lm[i] && ld[i] > 40 && !(exd && exd[i]) ? 1 : 0;
+    free(near, kernelS);
     const sc = Math.max(2, kb / 2);
     const cden = new cv.Mat();
     cv.GaussianBlur(cand, cden, new cv.Size(0, 0), sc);
@@ -602,23 +613,30 @@
     free(cand, cden, ...avg);
     const out = [];
     const tw = Math.max(16, Math.round(sw / 4)), thh = Math.max(16, Math.round(sh / 4));
-    const s1 = Math.max(1.5, 16.5 * scale), s2 = Math.max(2, tw / 6);
-    const den1 = new cv.Mat(), maskT = new cv.Mat(), den2T = new cv.Mat(), den2 = new cv.Mat();
+    const s1 = Math.max(1.5, (T.s1 ?? 16.5) * scale), s2 = Math.max(2, tw / 6);
+    // A fine estimate (about 1 mm) follows the sharp edge of a shadow; the smooth one (about 8 mm) keeps
+    // the paper even around blurry letters. The fine one is used only where the two differ over an area
+    // (a shadow edge), not around single letters.
+    const sF = Math.max(1, (T.sF ?? 2.5) * scale);
+    const den1 = new cv.Mat(), denF = new cv.Mat(), maskT = new cv.Mat(), den2T = new cv.Mat(), den2 = new cv.Mat();
     cv.GaussianBlur(mask, den1, new cv.Size(0, 0), s1);
+    cv.GaussianBlur(mask, denF, new cv.Size(0, 0), sF);
     cv.resize(mask, maskT, new cv.Size(tw, thh), 0, 0, cv.INTER_AREA);
     cv.GaussianBlur(maskT, den2T, new cv.Size(0, 0), s2);
     cv.resize(den2T, den2, new cv.Size(sw, sh), 0, 0, cv.INTER_LINEAR);
-    const d1 = den1.data32F, d2 = den2.data32F;
+    const d1 = den1.data32F, dF = denF.data32F, d2 = den2.data32F;
+    const smooth = [], fine = [];
     for (let c = 0; c < 3; c++) {
       const v = new cv.Mat(sh, sw, cv.CV_32FC1), vd = v.data32F;
       for (let i = 0, j = c; i < N; i++, j += 4) vd[i] = sd[j] * md[i];
-      const num1 = new cv.Mat(), vT = new cv.Mat(), num2T = new cv.Mat(), num2 = new cv.Mat();
+      const num1 = new cv.Mat(), numF = new cv.Mat(), vT = new cv.Mat(), num2T = new cv.Mat(), num2 = new cv.Mat();
       cv.GaussianBlur(v, num1, new cv.Size(0, 0), s1);
+      cv.GaussianBlur(v, numF, new cv.Size(0, 0), sF);
       cv.resize(v, vT, new cv.Size(tw, thh), 0, 0, cv.INTER_AREA);
       cv.GaussianBlur(vT, num2T, new cv.Size(0, 0), s2);
       cv.resize(num2T, num2, new cv.Size(sw, sh), 0, 0, cv.INTER_LINEAR);
-      const n1 = num1.data32F, n2 = num2.data32F;
-      const bgS = new cv.Mat(sh, sw, cv.CV_8UC1), bd = bgS.data;
+      const n1 = num1.data32F, nF = numF.data32F, n2 = num2.data32F;
+      const bs = new Float32Array(N), bf = new Float32Array(N);
       for (let i = 0; i < N; i++) {
         let b;
         if (d1[i] > 0.25) b = n1[i] / d1[i];
@@ -627,13 +645,31 @@
           const t = d1[i] / 0.25, coarse = n2[i] / d2[i];
           b = d1[i] > 0.01 ? t * (n1[i] / d1[i]) + (1 - t) * coarse : coarse;
         } else b = lm[i];
-        bd[i] = Math.max(16, Math.min(255, b));
+        bs[i] = b;
+        bf[i] = dF[i] > 0.2 ? nF[i] / dF[i] : b;
+      }
+      smooth.push(bs); fine.push(bf);
+      free(v, num1, numF, vT, num2T, num2);
+    }
+    const diff = new cv.Mat(sh, sw, cv.CV_32FC1), dd = diff.data32F, diffB = new cv.Mat();
+    for (let i = 0; i < N; i++) {
+      const a = smooth[0][i] + smooth[1][i] + smooth[2][i], f = fine[0][i] + fine[1][i] + fine[2][i];
+      dd[i] = Math.abs(f - a) / Math.max(48, a);
+    }
+    cv.GaussianBlur(diff, diffB, new cv.Size(0, 0), Math.max(1, s1 / 2));
+    const db = diffB.data32F, lo = T.lo ?? 0.03, hi = T.hi ?? 0.06;
+    for (let c = 0; c < 3; c++) {
+      const bgS = new cv.Mat(sh, sw, cv.CV_8UC1), bd = bgS.data, bs = smooth[c], bf = fine[c];
+      for (let i = 0; i < N; i++) {
+        const w = Math.min(1, Math.max(0, (db[i] - lo) / (hi - lo)));
+        bd[i] = Math.max(16, Math.min(255, bs[i] + w * (bf[i] - bs[i])));
       }
       const bg = new cv.Mat();
       cv.resize(bgS, bg, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
       out.push(bg);
-      free(v, num1, vT, num2T, num2, bgS);
+      bgS.delete();
     }
+    free(diff, diffB, denF);
     free(small, luma, localMax, kernel, mask, den1, maskT, den2T, den2);
     if (exS) exS.delete();
     return { bgs: out, paperShare: paper / N };

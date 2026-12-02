@@ -5,6 +5,7 @@ const fs = require('fs'), path = require('path');
 const cvm = require('../vendor/opencv.js');
 require('../scan-core.js');
 const S = globalThis.ScanCore;
+if (process.env.TUNE) S.TUNE = JSON.parse(process.env.TUNE);
 const base = process.argv[2];
 const meta = JSON.parse(fs.readFileSync(base + '.json'));
 const img = { width: meta.w, height: meta.h, data: new Uint8ClampedArray(fs.readFileSync(base + '.rgba')) };

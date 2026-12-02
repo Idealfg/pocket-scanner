@@ -1058,7 +1058,7 @@ engineReady.catch((err) => toast('The scanner engine did not load: ' + err.messa
 
 // ---------- updates ----------
 // The version number must match VERSION in sw.js. Settings shows it, so FG can see which version runs.
-const APP_VERSION = 8;
+const APP_VERSION = 9;
 $('set-version').textContent = `Version ${APP_VERSION}`;
 if ('serviceWorker' in navigator) {
   const hadController = !!navigator.serviceWorker.controller;
