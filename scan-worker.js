@@ -11,6 +11,28 @@ const ready = new Promise((resolve) => {
 
 const S = self.ScanCore;
 const asImg = (o) => ({ width: o.width, height: o.height, data: new Uint8ClampedArray(o.data) });
+let pending = null; // a page waiting for the flattening grid from the AI worker
+
+/** Straighten the page (or one half of a book spread). Returns the page image and its size in points. */
+function straighten(cv, p, img) {
+  if (p.book) {
+    const a4 = S.pageSize([[0, 0], [1, 0], [1, 1.4142], [0, 1.4142]], 'a4');
+    const spread = S.warpSpread(cv, img, p.flatten ? S.expandCorners(p.corners, 1.03) : p.corners);
+    const spine = p.book.spine || S.findSpine(cv, spread);
+    const gap = Math.round(spread.width * 0.012); // leave out the dark fold itself
+    const [x0, x1] = p.book.side === 'L' ? [0, spine - gap] : [spine + gap, spread.width];
+    return { page: S.cropScale(cv, spread, x0, x1, a4.px[0], a4.px[1]), pt: a4.pt, spine };
+  }
+  const size = S.pageSize(p.corners, p.size);
+  const page = S.warpPage(cv, img, p.flatten ? S.expandCorners(p.corners, 1.06) : p.corners, p.size, 0);
+  return { page, pt: size.pt, spine: null };
+}
+
+function finish(cv, page, p, pt, spine) {
+  const base = S.rotateImage(cv, page, p.rotation || 0);
+  const ptOut = (p.rotation || 0) % 180 ? [pt[1], pt[0]] : pt;
+  return { base, pt: ptOut, spine };
+}
 
 self.onmessage = async (e) => {
   const { id, op } = e.data;
@@ -25,11 +47,40 @@ self.onmessage = async (e) => {
       case 'detect':
         result = S.detectPage(cv, asImg(e.data.img));
         break;
-      case 'process': {
-        // Straighten, then apply the filter. Returns the straight page (base) and the filtered page.
-        const base = S.warpPage(cv, asImg(e.data.img), e.data.corners, e.data.size, e.data.rotation);
-        const out = S.applyFilter(cv, base, e.data.filter);
-        result = { base: send(base), out: send(out), pt: S.pageSize(e.data.corners, e.data.size).pt };
+      case 'build': {
+        // Photo -> straight page. With flattening and no grid yet, hand back the AI model input.
+        const p = e.data;
+        const { page, pt, spine } = straighten(cv, p, asImg(p.img));
+        if (p.flatten && !p.grid) {
+          pending = { page, p, pt, spine };
+          const input = S.modelInput(cv, page);
+          transfer.push(input.buffer);
+          result = { needGrid: true, input };
+          break;
+        }
+        const flat = p.flatten ? S.trimToPage(cv, S.applyGrid(cv, page, p.grid, page.width, page.height)) : page;
+        const r = finish(cv, flat, p, pt, spine);
+        result = { base: send(r.base), pt: r.pt, spine: r.spine };
+        break;
+      }
+      case 'buildFinish': {
+        if (!pending) throw new Error('Nothing to flatten');
+        const { page, p, pt, spine } = pending; pending = null;
+        const flat = S.trimToPage(cv, S.applyGrid(cv, page, e.data.grid, page.width, page.height));
+        const r = finish(cv, flat, p, pt, spine);
+        result = { base: send(r.base), pt: r.pt, spine: r.spine };
+        break;
+      }
+      case 'develop': {
+        // Straight page -> optional clean-up -> filter.
+        let img = asImg(e.data.img), cleaned = null, counts = null;
+        if (e.data.clean) {
+          const c = S.cleanPage(cv, img, e.data.clean);
+          img = cleaned = c.img; counts = c.counts;
+        }
+        const out = S.applyFilter(cv, img, e.data.filter);
+        result = { out: send(out), counts, cleaned: cleaned ? { width: cleaned.width, height: cleaned.height, data: new Uint8ClampedArray(cleaned.data) } : null };
+        if (result.cleaned) transfer.push(result.cleaned.data.buffer);
         break;
       }
       case 'filter':

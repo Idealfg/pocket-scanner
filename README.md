@@ -13,6 +13,16 @@ Photos never leave the phone.
 - Share or save the PDF through the iPhone share sheet (Files, iCloud Drive, Mail…).
 - Works offline after the first visit. The current document is kept on the phone.
 
+## Stage 2 (book pages and clean-up)
+- **Book: 2 pages** switch on the crop screen: one photo of an open book becomes two pages; the app finds the fold.
+- **Flatten**: straightens curved book pages with the free UVDoc model on the phone (about 32 MB, downloaded once,
+  then offline). It only moves pixels, so it cannot change letters. Always shown before/after with Keep or Undo.
+- **Clean up**: removes blue and red pen, fingers at the page edge, and anything you rub out with the eraser;
+  fills with the paper colour. Printed coloured shapes (headings, logos) and black print under pen lines are kept.
+- **Find marks (Claude)**: optional. Sends a small copy of the page to Claude Haiku 5.5 with your own key
+  (Settings, stored on the phone). Claude only returns boxes for handwriting, signatures, fingers and stains;
+  the phone removes them. Signatures are kept unless you tap them. About R0.01 per page.
+
 ## How it works
 | File | Job |
 |---|---|
@@ -20,6 +30,8 @@ Photos never leave the phone.
 | `scan-worker.js` | Loads OpenCV.js (WebAssembly) in a background worker and runs scan jobs. |
 | `pdf-build.js` | Builds the PDF with pdf-lib. |
 | `app.js`, `store.js` | Screens, camera input, crop handles, IndexedDB storage. |
+| `ml-worker.js` | Runs the UVDoc flattening model with ONNX Runtime Web (WASM, one thread); caches the model. |
+| `marks.js` | "Find marks": Claude Haiku 5.5 via the official SDK (`vendor/claude.js`, built with esbuild from `@anthropic-ai/sdk` + zod). |
 | `sw.js` | Offline cache. Bump `VERSION` on every release. |
 
 ## Tests
@@ -28,4 +40,10 @@ Photos never leave the phone.
 - `node test/run-quality.js 4032 && python3 -I test/score-ocr.py test/out/quality` – blurry-photo text test; Tesseract scores how readable each filter makes the text.
 - `node test/e2e.mjs <app-dir> <photo.jpg> <out-dir>` – full flow in headless Chrome (needs `puppeteer-core`).
 
-Libraries: OpenCV.js 4.10.0 (Apache 2.0), pdf-lib 1.17.1 (MIT), in `vendor/`.
+- `node test/run-clean.js` – pen, finger, handwriting box and eraser removal, plus the book split.
+- `node test/run-flatten.js models/UVDoc_grid.onnx <node_modules>` – curved page with and without flattening.
+- `node test/e2e-stage2.mjs <app-dir> test/out/photos <out-dir>` – clean-up (fake Claude answer), flatten, book, PDF in headless Chrome. Make the photos first with `node test/make-photos.js`.
+
+Libraries and models: OpenCV.js 4.10.0 (Apache 2.0), pdf-lib 1.17.1 (MIT), ONNX Runtime Web 1.20.1 (MIT),
+Anthropic TypeScript SDK (MIT) and zod (MIT) in `vendor/`. UVDoc grid model (Verhoeven, Magne, Sorkine-Hornung,
+ETH Zurich; MIT; ONNX export Apache 2.0, huggingface.co/fredcallagan/uvdoc-grid-onnx) in `models/`.

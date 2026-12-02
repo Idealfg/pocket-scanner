@@ -21,6 +21,9 @@
     <header class="bar">
       <h1>Pocket Scanner</h1>
       <button id="btn-new" class="ghost small" hidden>New</button>
+      <button id="btn-settings" class="icon-btn" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
     </header>
     <div class="content">
       <label class="title-field" id="title-wrap" hidden>
@@ -44,7 +47,7 @@
       <button id="btn-photos" class="secondary">Photos</button>
       <button id="btn-camera" class="primary big">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
-        Take photo
+        <span id="btn-camera-label">Take photo</span>
       </button>
       <button id="btn-pdf" class="secondary" disabled>Make PDF</button>
     </footer>
@@ -58,10 +61,16 @@
       <span class="spacer"></span>
     </header>
     <div class="stage" id="crop-stage"><canvas id="crop-canvas"></canvas></div>
-    <div class="seg" id="size-seg" role="radiogroup" aria-label="Page size">
-      <button data-size="a4" class="on">A4</button>
-      <button data-size="letter">Letter</button>
-      <button data-size="auto">Fit page</button>
+    <div class="crop-options">
+      <div class="seg" id="size-seg" role="radiogroup" aria-label="Page size">
+        <button data-size="a4" class="on">A4</button>
+        <button data-size="letter">Letter</button>
+        <button data-size="auto">Fit</button>
+      </div>
+      <button id="crop-book" class="chip" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2zM12 6v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        Book: 2 pages
+      </button>
     </div>
     <footer class="actions">
       <button id="crop-full" class="secondary">Whole photo</button>
@@ -79,11 +88,65 @@
     </header>
     <div class="stage"><img id="edit-img" alt="Scanned page"></div>
     <div class="filters" id="filters"></div>
-    <footer class="actions">
-      <button id="edit-crop" class="secondary">Crop</button>
-      <button id="edit-rotate" class="secondary">Rotate</button>
-      <button id="edit-retake" class="secondary">Retake</button>
+    <footer class="toolbar">
+      <button id="edit-crop" class="tool"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v16h16M2 6h16v16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Crop</button>
+      <button id="edit-rotate" class="tool"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Rotate</button>
+      <button id="edit-flatten" class="tool"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7c4-3 7 3 9 0s5-3 9 0M3 17h18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M12 10v4M10 12.5l2 1.5 2-1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Flatten</button>
+      <button id="edit-clean" class="tool"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3l6 6-9 9H6v-6z M10 8l6 6M4 21h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>Clean up</button>
+      <button id="edit-retake" class="tool"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>Retake</button>
     </footer>
+    <footer class="review-bar">
+      <p id="review-title">Keep it?</p>
+      <div class="actions">
+        <button id="review-undo" class="secondary">Undo</button>
+        <button id="review-before" class="secondary">Hold: before</button>
+        <button id="review-keep" class="primary">Keep</button>
+      </div>
+    </footer>
+  </section>
+
+  <!-- CLEAN UP: pen, fingers, stains, eraser, Claude "Find marks" -->
+  <section id="clean" class="screen dark">
+    <header class="bar">
+      <button id="clean-cancel" class="ghost small">Cancel</button>
+      <h2>Clean up</h2>
+      <button id="clean-keep" class="primary small">Keep</button>
+    </header>
+    <div class="stage"><canvas id="clean-canvas"></canvas></div>
+    <p class="status" id="clean-status">Cleaning…</p>
+    <div class="chips">
+      <button class="chip" data-opt="blue">Blue pen</button>
+      <button class="chip" data-opt="red">Red pen</button>
+      <button class="chip" data-opt="fingers">Fingers</button>
+      <button class="chip" id="clean-eraser">Eraser</button>
+      <button class="chip" id="clean-undo-stroke" hidden>Undo eraser</button>
+    </div>
+    <footer class="actions">
+      <button id="clean-before" class="secondary">Hold: before</button>
+      <button id="clean-claude" class="primary">Find marks (Claude)</button>
+    </footer>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="settings" class="screen">
+    <header class="bar">
+      <button id="set-back" class="ghost small">Back</button>
+      <h2>Settings</h2>
+      <span class="spacer"></span>
+    </header>
+    <div class="content">
+      <h3 class="set-h">Claude key (for "Find marks")</h3>
+      <p class="muted small-text">Claude finds handwriting, signatures, fingers and stains. It only returns where they are; your phone removes them. About R0.01 per page, from your Claude credits. The key stays on this phone.</p>
+      <div class="key-row">
+        <input id="set-key" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false" autocapitalize="off">
+        <button id="set-show" class="secondary small">Show</button>
+      </div>
+      <button id="set-save" class="primary big wide">Save</button>
+      <h3 class="set-h">Flattening model (free)</h3>
+      <p class="muted small-text" id="set-model">Checking…</p>
+      <button id="set-model-delete" class="secondary small">Remove download</button>
+      <p class="muted small-text about">Pocket Scanner works on this phone. Page flattening uses UVDoc (ETH Zurich, MIT licence) through ONNX Runtime.</p>
+    </div>
   </section>
 
   <!-- PDF ready sheet -->

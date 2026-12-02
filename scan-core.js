@@ -181,6 +181,10 @@
 
   /** Work out the output page size in pixels and in PDF points (1/72 inch). */
   function pageSize(corners, mode) {
+    if (typeof mode === 'string' && mode.startsWith('fixed:')) {
+      const [w, h] = mode.slice(6).split('x').map(Number);
+      return { px: [w, h], pt: [(w * 72) / DPI, (h * 72) / DPI] };
+    }
     const [tl, tr, br, bl] = corners;
     const w = (dist(tl, tr) + dist(bl, br)) / 2;
     const h = (dist(tl, bl) + dist(tr, br)) / 2;
@@ -226,6 +230,277 @@
     return res;
   }
 
+  // ---------- Curved-page flattening (UVDoc model; the model itself runs in ml-worker.js) ----------
+  const UVDOC_W = 496, UVDOC_H = 720, GRID_W = 31, GRID_H = 45;
+
+  /** Grow the 4 corners outward from their centre, so a bulging page edge stays inside the crop. */
+  function expandCorners(corners, f) {
+    const cx = corners.reduce((s, p) => s + p[0], 0) / 4, cy = corners.reduce((s, p) => s + p[1], 0) / 4;
+    return corners.map(([x, y]) => [cx + (x - cx) * f, cy + (y - cy) * f]);
+  }
+
+  /** Model input: the page shrunk to 496 x 720, RGB, values 0..1, channel by channel (CHW). */
+  function modelInput(cv, img) {
+    const m = cv.matFromImageData(img), s = new cv.Mat();
+    cv.resize(m, s, new cv.Size(UVDOC_W, UVDOC_H), 0, 0, cv.INTER_AREA);
+    const d = s.data, n = UVDOC_W * UVDOC_H, out = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++) {
+      out[i] = d[i * 4] / 255; out[n + i] = d[i * 4 + 1] / 255; out[2 * n + i] = d[i * 4 + 2] / 255;
+    }
+    free(m, s);
+    return out;
+  }
+
+  /**
+   * Bend the page flat with the model's grid (2 x 45 x 31, values -1..1 = where each output point
+   * comes from in the input). The grid is scaled up to the full output size, so the page keeps
+   * its full sharpness.
+   */
+  function applyGrid(cv, img, grid, outW, outH) {
+    const src = cv.matFromImageData(img);
+    const n = GRID_W * GRID_H;
+    const gx = cv.matFromArray(GRID_H, GRID_W, cv.CV_32F, Array.from(grid.subarray(0, n)));
+    const gy = cv.matFromArray(GRID_H, GRID_W, cv.CV_32F, Array.from(grid.subarray(n, 2 * n)));
+    const mx = new cv.Mat(), my = new cv.Mat(), out = new cv.Mat();
+    cv.resize(gx, mx, new cv.Size(outW, outH), 0, 0, cv.INTER_LINEAR);
+    cv.resize(gy, my, new cv.Size(outW, outH), 0, 0, cv.INTER_LINEAR);
+    const ax = (img.width - 1) / 2, ay = (img.height - 1) / 2;
+    const dx = mx.data32F, dy = my.data32F;
+    for (let i = 0; i < dx.length; i++) { dx[i] = (dx[i] + 1) * ax; dy[i] = (dy[i] + 1) * ay; }
+    cv.remap(src, out, mx, my, cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+    const res = toImage(out);
+    free(src, gx, gy, mx, my, out);
+    return res;
+  }
+
+  /**
+   * After flattening, a thin strip of table can remain at the edges. Look for the page once more
+   * and trim to it, but only when a clear page fills most of the picture.
+   */
+  function trimToPage(cv, img) {
+    const det = detectPage(cv, img);
+    if (!det.found) return img;
+    const area = polyArea(det.corners) / (img.width * img.height);
+    if (area < 0.8 || area > 0.995) return img;
+    return warpPage(cv, img, det.corners, 'fixed:' + img.width + 'x' + img.height, 0);
+  }
+
+  function rotateImage(cv, img, deg) {
+    if (!(deg % 360)) return img;
+    const m = cv.matFromImageData(img), r = rotateMat(cv, m, deg);
+    const res = toImage(r);
+    free(m, r);
+    return res;
+  }
+
+  // ---------- Book mode: two facing pages in one photo ----------
+
+  /** Straighten a two-page spread to two A4 pages side by side. */
+  function warpSpread(cv, img, corners) {
+    const src = cv.matFromImageData(img);
+    const w = Math.round(PAGE_SIZES.a4.wIn * DPI) * 2, h = Math.round(PAGE_SIZES.a4.hIn * DPI);
+    const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flat());
+    const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+    const M = cv.getPerspectiveTransform(from, to), out = new cv.Mat();
+    cv.warpPerspective(src, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+    const res = toImage(out);
+    free(src, from, to, M, out);
+    return res;
+  }
+
+  /**
+   * Find the spine (the fold between the pages): the darkest, longest vertical band near the
+   * middle. Returns its x position, or the middle when nothing stands out.
+   */
+  function findSpine(cv, img) {
+    const W = img.width, H = img.height, d = img.data;
+    const cols = new Float32Array(W);
+    const y0 = Math.round(H * 0.15), y1 = Math.round(H * 0.85);
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; cols[x] += d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; }
+    }
+    const k = Math.max(3, Math.round(W / 300)); // smooth away single text columns
+    const sm = new Float32Array(W);
+    for (let x = 0; x < W; x++) {
+      let s = 0, n = 0;
+      for (let j = -k; j <= k; j++) { const xx = x + j; if (xx >= 0 && xx < W) { s += cols[xx]; n++; } }
+      sm[x] = s / n;
+    }
+    const a = Math.round(W * 0.38), b = Math.round(W * 0.62);
+    let best = Math.round(W / 2), bestV = Infinity, mean = 0;
+    for (let x = a; x < b; x++) { mean += sm[x]; if (sm[x] < bestV) { bestV = sm[x]; best = x; } }
+    mean /= (b - a);
+    return bestV < mean * 0.93 ? best : Math.round(W / 2); // a clear dark fold, else the middle
+  }
+
+  /** Cut columns x0..x1 out of an image and scale them to outW x outH. */
+  function cropScale(cv, img, x0, x1, outW, outH) {
+    const m = cv.matFromImageData(img);
+    const roi = m.roi(new cv.Rect(x0, 0, Math.max(1, x1 - x0), img.height));
+    const out = new cv.Mat();
+    cv.resize(roi, out, new cv.Size(outW, outH), 0, 0, cv.INTER_CUBIC);
+    const res = toImage(out);
+    free(roi, m, out);
+    return res;
+  }
+
+  // ---------- Clean-up: pen marks, fingers, stains, eraser ----------
+
+  /**
+   * Keep the coloured marks that look like pen: lines and scribbles. Drop big solid printed shapes
+   * (coloured headings, logos): those are both thick (far from their own edge) and large.
+   */
+  function penOnly(cv, mask, scale) {
+    const k3 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, k3); // drop single-pixel noise
+    k3.delete();
+    const labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat(), dist = new cv.Mat();
+    const n = cv.connectedComponentsWithStats(mask, labels, stats, cents, 8, cv.CV_32S);
+    cv.distanceTransform(mask, dist, cv.DIST_L2, 3);
+    const maxD = new Float32Array(n), L = labels.data32S, D = dist.data32F;
+    for (let i = 0; i < L.length; i++) if (L[i] && D[i] > maxD[L[i]]) maxD[L[i]] = D[i];
+    const big = mask.rows * mask.cols * 0.004;
+    const keep = new Uint8Array(n);
+    for (let i = 1; i < n; i++) {
+      const area = stats.intAt(i, 4);
+      const thick = maxD[i] > 7 * scale;
+      keep[i] = thick && area > big ? 0 : 1;
+    }
+    const out = new cv.Mat(mask.rows, mask.cols, cv.CV_8UC1, new cv.Scalar(0)), o = out.data;
+    for (let i = 0; i < L.length; i++) if (keep[L[i]] && L[i]) o[i] = 255;
+    free(labels, stats, cents, dist, mask);
+    return out;
+  }
+
+  function grow(cv, mask, r) {
+    if (r < 1) return;
+    const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(2 * r + 1, 2 * r + 1));
+    cv.dilate(mask, mask, k);
+    k.delete();
+  }
+
+  /**
+   * Remove marks that are not part of the printed page, and fill them with the paper colour.
+   * opts: { blue, red, fingers: booleans,
+   *         boxes: [{ kind: 'handwriting'|'signature'|'finger'|'stain', box: [x1,y1,x2,y2], on }],
+   *         strokes: [{ r, pts: [[x,y], ...] }] }   (all in page pixels)
+   * Returns { img, counts: { blue, red, fingers } }.
+   */
+  function cleanPage(cv, img, opts) {
+    const scale = img.width / 1654;
+    const W = img.width, H = img.height;
+    const m = cv.matFromImageData(img);
+    const norm = removeShadow(cv, m);
+    const fill = new cv.Mat(H, W, cv.CV_8UC1, new cv.Scalar(0)); // 255 = replace with paper
+    const counts = { blue: 0, red: 0, fingers: 0 };
+    const rgb = new cv.Mat(), hsv = new cv.Mat();
+    cv.cvtColor(norm, rgb, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+    const range = (lo, hi) => {
+      const out = new cv.Mat();
+      const l = new cv.Mat(H, W, cv.CV_8UC3, new cv.Scalar(...lo)), h = new cv.Mat(H, W, cv.CV_8UC3, new cv.Scalar(...hi));
+      cv.inRange(hsv, l, h, out);
+      free(l, h);
+      return out;
+    };
+    const pen = new cv.Mat(H, W, cv.CV_8UC1, new cv.Scalar(0)); // pen pixels: print under them is protected
+    const addPen = (mask, key) => {
+      const p = penOnly(cv, mask, scale);
+      grow(cv, p, Math.round(2 * scale) + 1);
+      counts[key] = cv.countNonZero(p);
+      cv.bitwise_or(pen, p, pen);
+      p.delete();
+    };
+    // Pen colours (OpenCV hue runs 0..180): blue ink about 95..135, red ink near 0 or 180.
+    if (opts.blue) addPen(range([95, 60, 0], [135, 255, 250]), 'blue');
+    if (opts.red) {
+      const r1 = range([0, 70, 0], [10, 255, 250]), r2 = range([160, 70, 0], [180, 255, 250]);
+      cv.bitwise_or(r1, r2, r1); r2.delete();
+      addPen(r1, 'red');
+    }
+    // Fingers: skin colour (YCrCb) in blobs that touch the page edge.
+    if (opts.fingers) {
+      const ycc = new cv.Mat(), skin = new cv.Mat(), mRgb = new cv.Mat();
+      cv.cvtColor(m, mRgb, cv.COLOR_RGBA2RGB);
+      cv.cvtColor(mRgb, ycc, cv.COLOR_RGB2YCrCb);
+      const l = new cv.Mat(H, W, cv.CV_8UC3, new cv.Scalar(40, 136, 77)), h = new cv.Mat(H, W, cv.CV_8UC3, new cv.Scalar(255, 180, 130));
+      cv.inRange(ycc, l, h, skin);
+      const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(odd(9 * scale), odd(9 * scale)));
+      cv.morphologyEx(skin, skin, cv.MORPH_OPEN, k);
+      cv.morphologyEx(skin, skin, cv.MORPH_CLOSE, k);
+      const labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
+      const n = cv.connectedComponentsWithStats(skin, labels, stats, cents, 8, cv.CV_32S);
+      const band = Math.round(Math.min(W, H) * 0.025), minArea = W * H * 0.0015;
+      const keep = new Uint8Array(n);
+      for (let i = 1; i < n; i++) {
+        const x = stats.intAt(i, 0), y = stats.intAt(i, 1), w = stats.intAt(i, 2), hh = stats.intAt(i, 3), a = stats.intAt(i, 4);
+        const touches = x <= band || y <= band || x + w >= W - band || y + hh >= H - band;
+        if (touches && a >= minArea) { keep[i] = 1; counts.fingers++; }
+      }
+      if (counts.fingers) {
+        const L = labels.data32S, fd = new cv.Mat(H, W, cv.CV_8UC1, new cv.Scalar(0)), f = fd.data;
+        for (let i = 0; i < L.length; i++) if (keep[L[i]]) f[i] = 255;
+        grow(cv, fd, Math.round(14 * scale)); // include the soft shadow round the finger
+        cv.bitwise_or(fill, fd, fill);
+        fd.delete();
+      }
+      free(ycc, skin, mRgb, l, h, k, labels, stats, cents);
+    }
+    // Marks Claude found (boxes) and eraser strokes.
+    const nd = norm.data;
+    for (const b of opts.boxes || []) {
+      if (!b.on) continue;
+      const pad = Math.round(8 * scale);
+      const x1 = Math.max(0, Math.floor(Math.min(b.box[0], b.box[2]) - pad)), x2 = Math.min(W, Math.ceil(Math.max(b.box[0], b.box[2]) + pad));
+      const y1 = Math.max(0, Math.floor(Math.min(b.box[1], b.box[3]) - pad)), y2 = Math.min(H, Math.ceil(Math.max(b.box[1], b.box[3]) + pad));
+      const f = fill.data;
+      for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) {
+        const i = y * W + x, j = i * 4;
+        const L = (nd[j] * 77 + nd[j + 1] * 150 + nd[j + 2] * 29) >> 8;
+        if (b.kind === 'finger') f[i] = 255;                 // the whole box
+        else if (b.kind === 'stain') { if (L > 120) f[i] = 255; } // keep dark print, clear the stain
+        else if (L < 215) f[i] = 255;                        // handwriting: the ink inside the box
+      }
+    }
+    if (opts.boxes && opts.boxes.some((b) => b.on && b.kind !== 'finger')) {
+      // widen ink pixels a little so no grey outline remains
+      const tmp = new cv.Mat(H, W, cv.CV_8UC1, new cv.Scalar(0));
+      const f = fill.data, t = tmp.data;
+      for (let i = 0; i < f.length; i++) t[i] = f[i];
+      grow(cv, tmp, Math.round(2 * scale));
+      cv.bitwise_or(fill, tmp, fill);
+      tmp.delete();
+    }
+    for (const st of opts.strokes || []) {
+      const r = Math.max(2, Math.round(st.r));
+      for (let i = 0; i < st.pts.length; i++) {
+        const a = st.pts[i], b = st.pts[Math.max(0, i - 1)];
+        cv.line(fill, new cv.Point(Math.round(b[0]), Math.round(b[1])), new cv.Point(Math.round(a[0]), Math.round(a[1])), new cv.Scalar(255), 2 * r, cv.LINE_8);
+      }
+    }
+    // Pen lines that cross print: keep the black print pixels (dark and grey, not coloured).
+    {
+      const pd = pen.data, f = fill.data;
+      for (let i = 0; i < pd.length; i++) {
+        if (!pd[i] || f[i]) continue;
+        const j = i * 4, r = nd[j], g = nd[j + 1], b = nd[j + 2];
+        const L = (r * 77 + g * 150 + b * 29) >> 8, sat = Math.max(r, g, b) - Math.min(r, g, b);
+        if (!(L < 130 && sat < 50)) f[i] = 255;
+      }
+    }
+    // Fill: paper colour estimated with the marks left out.
+    const { bgs } = paperBackground(cv, m, fill);
+    const md = m.data, f = fill.data, b0 = bgs[0].data, b1 = bgs[1].data, b2 = bgs[2].data;
+    for (let i = 0; i < f.length; i++) {
+      if (!f[i]) continue;
+      const j = i * 4;
+      md[j] = b0[i]; md[j + 1] = b1[i]; md[j + 2] = b2[i];
+    }
+    const res = toImage(m);
+    free(m, norm, fill, pen, rgb, hsv, ...bgs);
+    return { img: res, counts };
+  }
+
   function toImage(m) {
     return { width: m.cols, height: m.rows, data: new Uint8ClampedArray(m.data) };
   }
@@ -239,7 +514,7 @@
    * 3. Spread the paper colour into the gaps with a weighted blur (normalised convolution),
    * once at a fine scale and once at a coarse scale for big gaps.
    */
-  function paperBackground(cv, rgba) {
+  function paperBackground(cv, rgba, exclude) {
     const W = rgba.cols, H = rgba.rows;
     const sw = Math.max(48, Math.round(W / 4)), sh = Math.max(48, Math.round((H * sw) / W));
     const small = new cv.Mat();
@@ -252,10 +527,12 @@
     const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kb, kb));
     cv.dilate(luma, localMax, kernel);
     const mask = new cv.Mat(sh, sw, cv.CV_32FC1), md = mask.data32F, lm = localMax.data;
+    let exd = null, exS = null;
+    if (exclude) { exS = new cv.Mat(); cv.resize(exclude, exS, new cv.Size(sw, sh), 0, 0, cv.INTER_LINEAR); exd = exS.data; }
     let paper = 0;
     for (let i = 0, j = 0; i < N; i++, j += 4) {
       const mx = Math.max(sd[j], sd[j + 1], sd[j + 2]), mn = Math.min(sd[j], sd[j + 1], sd[j + 2]);
-      const ok = ld[i] >= 0.82 * lm[i] && mx - mn < 60 && ld[i] > 40;
+      const ok = ld[i] >= 0.82 * lm[i] && mx - mn < 60 && ld[i] > 40 && !(exd && exd[i]);
       md[i] = ok ? 1 : 0; paper += md[i];
     }
     const out = [];
@@ -293,6 +570,7 @@
       free(v, num1, vT, num2T, num2, bgS);
     }
     free(small, luma, localMax, kernel, mask, den1, maskT, den2T, den2);
+    if (exS) exS.delete();
     return { bgs: out, paperShare: paper / N };
   }
 
@@ -465,5 +743,9 @@
     return res;
   }
 
-  root.ScanCore = { DPI, PAGE_SIZES, FILTERS, detectPage, pageSize, warpPage, applyFilter, shrink, orderCorners };
+  root.ScanCore = {
+    DPI, PAGE_SIZES, FILTERS, detectPage, pageSize, warpPage, applyFilter, shrink, orderCorners,
+    expandCorners, modelInput, applyGrid, trimToPage, rotateImage, UVDOC_W, UVDOC_H,
+    warpSpread, findSpine, cropScale, cleanPage,
+  };
 })(typeof self !== 'undefined' ? self : globalThis);

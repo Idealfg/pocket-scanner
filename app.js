@@ -1,4 +1,4 @@
-/* Pocket Scanner – main app (screens, camera input, crop handles, PDF export). */
+/* Pocket Scanner – main app (screens, camera input, crop handles, flatten, clean-up, PDF export). */
 import { loadDraft, saveDraft, clearDraft } from './store.js';
 
 const $ = (id) => document.getElementById(id);
@@ -7,38 +7,60 @@ const FILTER_NAMES = {
   magic: 'Magic', noshadow: 'No shadow', original: 'Original', lighten: 'Lighten', gray: 'Grey', bw: 'B&W',
 };
 const FILTER_ORDER = ['magic', 'noshadow', 'original', 'lighten', 'gray', 'bw'];
+const KIND_NAMES = { handwriting: 'Writing', signature: 'Signature', finger: 'Finger', stain: 'Stain' };
 
 const pref = {
   get(k, d) { try { return localStorage.getItem('ps.' + k) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('ps.' + k, v); } catch { /* private mode */ } },
+  del(k) { try { localStorage.removeItem('ps.' + k); } catch { /* private mode */ } },
 };
 
 // ---------- state ----------
-const state = {
-  title: '',
-  pages: [], // { id, photo: Blob, photoW, photoH, corners, size, rotation, filter, base: Blob, out: Blob, pt: [w,h] }
-};
-let editing = null; // { page, isNew, baseImg (ImageData) }
-let cropping = null; // { page, isNew, img: HTMLImageElement, corners, auto }
+// A page: { id, photo: Blob, photoW, photoH, corners, size, rotation, filter,
+//           book: null | { side: 'L'|'R', spine }, flatten, grid: Float32Array | null,
+//           clean: null | { blue, red, fingers, boxes, strokes },
+//           base: Blob (straight page), cleaned: Blob | null, out: Blob (final page), pt: [w, h] }
+const state = { title: '', pages: [] };
+let editing = null; // { page, isNew, srcImg (pixels the filters start from) }
+let cropping = null; // { page, isNew, img, corners, auto, book }
+let cleaning = null; // clean-up screen state
 
-// ---------- worker ----------
-const worker = new Worker('scan-worker.js');
-let jobSeq = 0;
-const jobs = new Map();
-worker.onmessage = (e) => {
-  const { id, ok, result, error } = e.data;
-  const j = jobs.get(id); jobs.delete(id);
-  if (!j) return;
-  ok ? j.resolve(result) : j.reject(new Error(error));
-};
-worker.onerror = (e) => { for (const j of jobs.values()) j.reject(new Error(e.message || 'Scanner engine failed')); jobs.clear(); };
-function job(op, payload = {}, transfer = []) {
-  const id = ++jobSeq;
-  return new Promise((resolve, reject) => {
-    jobs.set(id, { resolve, reject });
-    worker.postMessage({ id, op, ...payload }, transfer);
-  });
+class Cancelled extends Error {}
+
+// ---------- workers ----------
+function makeWorkerClient(url, idleMs) {
+  let w = null, seq = 0, idle;
+  const jobs = new Map();
+  const start = () => {
+    w = new Worker(url);
+    w.onmessage = (e) => {
+      const { id, ok, result, error, progress } = e.data;
+      const j = jobs.get(id);
+      if (!j) return;
+      if (progress !== undefined) { if (j.onProgress) j.onProgress(progress); return; }
+      jobs.delete(id);
+      ok ? j.resolve(result) : j.reject(new Error(error));
+    };
+    w.onerror = (e) => {
+      for (const j of jobs.values()) j.reject(new Error(e.message || 'Background engine failed'));
+      jobs.clear(); w.terminate(); w = null;
+    };
+  };
+  return (op, payload = {}, transfer = [], onProgress) => {
+    if (!w) start();
+    clearTimeout(idle);
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      jobs.set(id, { resolve, reject, onProgress });
+      w.postMessage({ id, op, ...payload }, transfer);
+    }).finally(() => {
+      // The AI worker holds about 100 MB; let it go when not used for a while.
+      if (idleMs && !jobs.size) idle = setTimeout(() => { if (w && !jobs.size) { w.terminate(); w = null; } }, idleMs);
+    });
+  };
 }
+const job = makeWorkerClient('scan-worker.js', 0);
+const mlJob = makeWorkerClient('ml-worker.js', 90000);
 const engineReady = job('warmup');
 
 // ---------- small helpers ----------
@@ -46,15 +68,16 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 function show(screen) {
   document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === screen));
 }
-function busy(msg) { $('busy-msg').textContent = msg; $('busy').hidden = !msg; }
+function busy(msg) { $('busy-msg').textContent = msg || ''; $('busy').hidden = !msg; }
 let toastTimer;
 function toast(msg, ms = 2600) {
   const t = $('toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
 function fail(err) {
-  console.error(err);
   busy(null);
+  if (err instanceof Cancelled) return;
+  console.error(err);
   toast('Something went wrong: ' + (err && err.message ? err.message : err), 5000);
 }
 function defaultTitle() {
@@ -85,6 +108,10 @@ function pixels(img, maxSide) {
   c.width = c.height = 0;
   return data;
 }
+async function blobPixels(blob, maxSide = 5000) {
+  const img = await loadImage(blob);
+  try { return pixels(img, maxSide); } finally { releaseImage(img); }
+}
 function canvasFrom(imgData) {
   const c = document.createElement('canvas'); c.width = imgData.width; c.height = imgData.height;
   c.getContext('2d').putImageData(new ImageData(imgData.data, imgData.width, imgData.height), 0, 0);
@@ -102,12 +129,66 @@ async function encode(imgData, filter) {
   return b;
 }
 const plain = (d) => ({ width: d.width, height: d.height, data: d.data });
+const copyOf = (d) => ({ width: d.width, height: d.height, data: new Uint8ClampedArray(d.data) });
 
 // ---------- persistence (the current document survives app restarts) ----------
 let saveTimer;
 function persist() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveDraft({ title: state.title, pages: state.pages }).catch(console.warn), 300);
+}
+
+// ---------- the page pipeline: photo -> straight (flat) page -> clean-up -> filter ----------
+
+/** Ask for the free flattening model (downloads once), then get its grid for this page. */
+async function flattenGrid(input) {
+  const cached = await mlJob('cached');
+  if (!cached && !confirm('Flattening uses a free AI model that runs on this phone.\n\nDownload it now? About 32 MB, only once. Use Wi-Fi if you can.')) {
+    throw new Cancelled();
+  }
+  busy(cached ? 'Flattening the page…' : 'Downloading the flattening model… 0%');
+  return mlJob('uvdoc', { input }, [input.buffer], (pct) => busy(pct < 100 ? `Downloading the flattening model… ${pct}%` : 'Flattening the page…'));
+}
+
+/** Photo -> straight page (page.base). Returns the base pixels. */
+async function buildBase(page) {
+  await engineReady;
+  const full = await blobPixels(page.photo, MAX_PHOTO);
+  const k = full.width / page.photoW; // 1 unless the canvas had to shrink
+  let r = await job('build', {
+    img: plain(full), corners: page.corners.map(([x, y]) => [x * k, y * k]), size: page.size,
+    rotation: page.rotation, book: page.book, flatten: !!page.flatten, grid: page.grid || null,
+  }, [full.data.buffer]);
+  if (r.needGrid) {
+    page.grid = await flattenGrid(r.input);
+    r = await job('buildFinish', { grid: page.grid });
+  }
+  if (page.book && r.spine) page.book.spine = r.spine;
+  page.base = await encode(r.base, 'base');
+  page.pt = r.pt;
+  return r.base;
+}
+
+/** Straight page -> clean-up -> filter. Fills page.cleaned and page.out. Returns the filter's source pixels. */
+async function develop(page, baseImg) {
+  const c = copyOf(baseImg);
+  const r = await job('develop', { img: c, clean: page.clean || null, filter: page.filter }, [c.data.buffer]);
+  page.out = await encode(r.out, page.filter);
+  page.cleaned = r.cleaned ? await encode(r.cleaned, 'base') : null;
+  return r.cleaned || baseImg;
+}
+
+async function processPage(page) {
+  const base = await buildBase(page);
+  return develop(page, base);
+}
+
+/** Marks and eraser strokes sit at page positions; they no longer fit after a crop, rotate or flatten change. */
+function dropMarks(page) {
+  if (!page.clean) return;
+  const had = (page.clean.boxes || []).length + (page.clean.strokes || []).length;
+  page.clean = { ...page.clean, boxes: [], strokes: [] };
+  if (had) toast('Eraser marks were cleared because the page shape changed.');
 }
 
 // ---------- home ----------
@@ -120,15 +201,16 @@ function renderHome() {
   $('title-wrap').hidden = !has;
   $('btn-new').hidden = !has;
   $('btn-pdf').disabled = !has;
-  $('btn-camera').lastChild.textContent = has ? ' Add page' : ' Take photo';
+  $('btn-camera-label').textContent = has ? 'Add page' : 'Take photo';
   $('doc-title').value = state.title;
   state.pages.forEach((p, i) => {
     let url = thumbUrls.get(p.out);
     if (!url) { url = URL.createObjectURL(p.out); thumbUrls.set(p.out, url); }
     const b = document.createElement('button');
     b.className = 'page-tile';
-    b.innerHTML = `<img alt=""><span>Page ${i + 1}</span>`;
+    b.innerHTML = '<img alt=""><span></span>';
     b.querySelector('img').src = url;
+    b.querySelector('span').textContent = `Page ${i + 1}` + (p.flatten ? ' · flat' : '') + (p.clean ? ' · clean' : '');
     b.onclick = () => openEdit(p, false).catch(fail);
     grid.appendChild(b);
   });
@@ -173,16 +255,17 @@ async function detect(img, photoW) {
   return { found: r.found, corners: r.corners.map(([x, y]) => [x * k, y * k]) };
 }
 
+const newPage = (ph) => ({
+  id: uid(), ...ph, size: pref.get('size', 'a4'), rotation: 0, filter: pref.get('filter', 'magic'),
+  book: null, flatten: false, grid: null, clean: null, cleaned: null,
+});
+
 $('in-camera').onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   try {
     busy('Finding the page…');
-    const ph = await preparePhoto(file);
-    const page = {
-      id: uid(), ...ph, size: pref.get('size', 'a4'), rotation: 0, filter: pref.get('filter', 'magic'),
-    };
-    await openCrop(page, true);
+    await openCrop(newPage(await preparePhoto(file)), true);
   } catch (err) { fail(err); }
 };
 
@@ -192,8 +275,7 @@ $('in-photos').onchange = async (e) => {
   try {
     for (let i = 0; i < files.length; i++) {
       busy(`Scanning picture ${i + 1} of ${files.length}…`);
-      const ph = await preparePhoto(files[i]);
-      const page = { id: uid(), ...ph, size: pref.get('size', 'a4'), rotation: 0, filter: pref.get('filter', 'magic') };
+      const page = newPage(await preparePhoto(files[i]));
       const img = await loadImage(page.photo);
       page.corners = (await detect(img, page.photoW)).corners;
       releaseImage(img);
@@ -207,24 +289,6 @@ $('in-photos').onchange = async (e) => {
     if (files.length > 1) toast('Tap a page to fix its edges or filter.');
   } catch (err) { fail(err); }
 };
-
-/** Straighten + filter a page from its photo. Fills page.base, page.out, page.pt. */
-async function processPage(page) {
-  await engineReady;
-  const img = await loadImage(page.photo);
-  const full = pixels(img, MAX_PHOTO);
-  releaseImage(img);
-  const k = full.width / page.photoW; // 1 unless the canvas had to shrink
-  const r = await job('process', {
-    img: plain(full), corners: page.corners.map(([x, y]) => [x * k, y * k]),
-    size: page.size, rotation: page.rotation, filter: page.filter,
-  }, [full.data.buffer]);
-  page.base = await encode(r.base, 'base');
-  page.out = await encode(r.out, page.filter);
-  page.pt = r.pt;
-  if (page.rotation % 180) page.pt = [r.pt[1], r.pt[0]];
-  return r.base;
-}
 
 // ---------- crop screen ----------
 const cropCanvas = $('crop-canvas');
@@ -241,13 +305,26 @@ async function openCrop(page, isNew) {
   }
   busy(null);
   if (cropping) releaseImage(cropping.img);
-  cropping = { page, isNew, img, corners: page.corners.map((p) => p.slice()), auto };
+  cropping = {
+    page, isNew, img, corners: page.corners.map((p) => p.slice()), auto,
+    book: isNew ? pref.get('book', '0') === '1' : !!page.book,
+  };
   $('crop-msg').textContent = auto && !auto.found
     ? 'No page edges found. Drag the corners.'
     : 'Drag the corners to the page edges';
   document.querySelectorAll('#size-seg button').forEach((b) => b.classList.toggle('on', b.dataset.size === page.size));
+  renderBookToggle();
   show('crop');
   requestAnimationFrame(drawCrop);
+}
+
+function renderBookToggle() {
+  const on = cropping.book;
+  $('crop-book').classList.toggle('on', on);
+  $('crop-book').setAttribute('aria-pressed', on ? 'true' : 'false');
+  $('crop-book').disabled = !cropping.isNew && !cropping.page.book; // a single page cannot turn into two later
+  $('size-seg').classList.toggle('disabled', on);
+  if (cropping.corners) drawCrop();
 }
 
 function layoutCrop() {
@@ -299,6 +376,11 @@ function drawCrop() {
   ctx.restore();
   ctx.lineWidth = 2.5; ctx.strokeStyle = ok ? '#2bd9c5' : '#ff5a4f';
   ctx.beginPath(); q.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath(); ctx.stroke();
+  if (cropping.book) {
+    // dashed middle line: where the two pages meet (the app finds the exact fold itself)
+    const mt = [(q[0][0] + q[1][0]) / 2, (q[0][1] + q[1][1]) / 2], mb = [(q[3][0] + q[2][0]) / 2, (q[3][1] + q[2][1]) / 2];
+    ctx.save(); ctx.setLineDash([8, 6]); ctx.beginPath(); ctx.moveTo(...mt); ctx.lineTo(...mb); ctx.stroke(); ctx.restore();
+  }
   for (const [x, y] of q) {
     ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fill();
@@ -324,10 +406,10 @@ function drawLoupe(ctx, [x, y], W) {
   ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke();
 }
 
-function pointerPos(e) { const r = cropCanvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+function canvasPos(canvas, e) { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
 cropCanvas.addEventListener('pointerdown', (e) => {
   if (!cropping) return;
-  const p = pointerPos(e);
+  const p = canvasPos(cropCanvas, e);
   const q = cropping.corners.map(toScreen);
   let best = -1, bd = 48;
   q.forEach((c, i) => { const d = Math.hypot(c[0] - p[0], c[1] - p[1]); if (d < bd) { bd = d; best = i; } });
@@ -339,21 +421,27 @@ cropCanvas.addEventListener('pointerdown', (e) => {
 });
 cropCanvas.addEventListener('pointermove', (e) => {
   if (!drag) return;
-  const [x, y] = pointerPos(e);
+  const [x, y] = canvasPos(cropCanvas, e);
   cropping.corners[drag.i] = toPhoto([x + drag.dx, y + drag.dy]);
   drawCrop();
 });
 const endDrag = () => { if (drag) { drag = null; drawCrop(); } };
 cropCanvas.addEventListener('pointerup', endDrag);
 cropCanvas.addEventListener('pointercancel', endDrag);
-window.addEventListener('resize', () => cropping && drawCrop());
+window.addEventListener('resize', () => { if (cropping) drawCrop(); if (cleaning) drawClean(); });
 
 document.querySelectorAll('#size-seg button').forEach((b) => {
   b.onclick = () => {
+    if (cropping.book) return;
     cropping.page.size = b.dataset.size; pref.set('size', b.dataset.size);
     document.querySelectorAll('#size-seg button').forEach((x) => x.classList.toggle('on', x === b));
   };
 });
+$('crop-book').onclick = () => {
+  cropping.book = !cropping.book;
+  if (cropping.isNew) pref.set('book', cropping.book ? '1' : '0');
+  renderBookToggle();
+};
 $('crop-full').onclick = () => {
   const { photoW: w, photoH: h } = cropping.page;
   cropping.corners = [[0, 0], [w, 0], [w, h], [0, h]]; drawCrop();
@@ -371,33 +459,49 @@ $('crop-cancel').onclick = () => {
   if (isNew) { show('home'); renderHome(); } else openEdit(page, false).catch(fail);
 };
 $('crop-next').onclick = async () => {
-  const { page, isNew } = cropping;
+  const { page, isNew, book } = cropping;
+  const changed = !isNew && JSON.stringify(page.corners) !== JSON.stringify(cropping.corners);
   page.corners = cropping.corners;
   releaseImage(cropping.img); cropping = null;
   try {
+    if (changed) { page.grid = null; if (page.book) page.book.spine = null; dropMarks(page); }
+    if (isNew && book) {
+      // Two facing pages: one photo, two pages (left and right of the fold).
+      busy('Splitting the two pages…');
+      const left = { ...page, book: { side: 'L', spine: null } };
+      const right = { ...page, id: uid(), book: { side: 'R', spine: null } };
+      await processPage(left);
+      right.book.spine = left.book.spine; // same fold for both halves
+      await processPage(right);
+      state.pages.push(left, right);
+      if (!state.title) state.title = defaultTitle();
+      persist(); busy(null);
+      toast('Two pages added. Tap Flatten if the pages curve.');
+      await openEdit(left, true);
+      return;
+    }
     busy('Straightening the page…');
-    const base = await processPage(page);
+    const src = await processPage(page);
     if (isNew) {
       state.pages.push(page);
       if (!state.title) state.title = defaultTitle();
     }
     persist();
     busy(null);
-    await openEdit(page, isNew, base);
+    await openEdit(page, isNew, src);
   } catch (err) { fail(err); show('home'); renderHome(); }
 };
 
 // ---------- edit screen ----------
 let editUrl;
-async function openEdit(page, isNew, baseImg) {
-  if (!baseImg) {
-    const img = await loadImage(page.base);
-    baseImg = pixels(img, 4000);
-    releaseImage(img);
-  }
-  editing = { page, isNew, baseImg };
+async function openEdit(page, isNew, srcImg) {
+  if (!srcImg) srcImg = await blobPixels(page.cleaned || page.base);
+  editing = { page, isNew, srcImg };
   $('edit-title').textContent = `Page ${state.pages.indexOf(page) + 1} of ${state.pages.length}`;
+  $('edit-flatten').classList.toggle('on', !!page.flatten);
+  $('edit-clean').classList.toggle('on', !!page.clean);
   setEditImage(page.out);
+  setReviewMode(false);
   show('edit');
   renderFilters();
 }
@@ -422,17 +526,16 @@ async function renderFilters() {
     tiles[f] = c;
   }
   // previews are made from a small copy of the page
-  const base = editing.baseImg;
-  const copy = new Uint8ClampedArray(base.data);
-  const prev = await job('previews', { img: { width: base.width, height: base.height, data: copy }, width: 128 }, [copy.buffer]);
+  const src = copyOf(editing.srcImg);
+  const prev = await job('previews', { img: src, width: 128 }, [src.data.buffer]);
   for (const f of FILTER_ORDER) {
     const c = tiles[f], p = prev[f];
-    const src = canvasFrom(p);
+    const pc = canvasFrom(p);
     const ctx = c.getContext('2d');
     const s = Math.min(c.width / p.width, c.height / p.height);
     const w = p.width * s, h = p.height * s;
-    ctx.drawImage(src, (c.width - w) / 2, (c.height - h) / 2, w, h);
-    src.width = src.height = 0;
+    ctx.drawImage(pc, (c.width - w) / 2, (c.height - h) / 2, w, h);
+    pc.width = pc.height = 0;
   }
 }
 
@@ -440,9 +543,8 @@ async function chooseFilter(f) {
   const page = editing.page;
   if (page.filter === f) return;
   busy('Applying filter…');
-  const base = editing.baseImg;
-  const copy = new Uint8ClampedArray(base.data);
-  const out = await job('filter', { img: { width: base.width, height: base.height, data: copy }, filter: f }, [copy.buffer]);
+  const src = copyOf(editing.srcImg);
+  const out = await job('filter', { img: src, filter: f }, [src.data.buffer]);
   page.filter = f; pref.set('filter', f);
   page.out = await encode(out, f);
   persist();
@@ -451,19 +553,74 @@ async function chooseFilter(f) {
   busy(null);
 }
 
+/** Before/after check: shows the new page; hold the button to see the old one. Resolves true for Keep. */
+let reviewDone = null;
+function setReviewMode(on) {
+  $('edit').classList.toggle('reviewing', on);
+}
+function review(beforeBlob, afterBlob, title) {
+  setEditImage(afterBlob);
+  $('review-title').textContent = title;
+  setReviewMode(true);
+  const beforeUrl = URL.createObjectURL(beforeBlob);
+  return new Promise((resolve) => {
+    reviewDone = (keep) => {
+      URL.revokeObjectURL(beforeUrl);
+      reviewDone = null;
+      setReviewMode(false);
+      resolve(keep);
+    };
+    const showBefore = (on) => { $('edit-img').src = on ? beforeUrl : editUrl; $('review-before').classList.toggle('on', on); };
+    $('review-before').onpointerdown = (e) => { e.preventDefault(); showBefore(true); };
+    $('review-before').onpointerup = $('review-before').onpointerleave = $('review-before').onpointercancel = () => showBefore(false);
+  });
+}
+$('review-keep').onclick = () => reviewDone && reviewDone(true);
+$('review-undo').onclick = () => reviewDone && reviewDone(false);
+
+const snapshot = (p) => ({ ...p, book: p.book && { ...p.book }, clean: p.clean && { ...p.clean } });
+
 $('edit-done').onclick = () => { editing = null; show('home'); renderHome(); };
 $('edit-crop').onclick = () => { const p = editing.page; editing = null; openCrop(p, false).catch(fail); };
 $('edit-rotate').onclick = async () => {
   try {
     const p = editing.page;
     p.rotation = (p.rotation + 90) % 360;
+    dropMarks(p);
     busy('Rotating…');
-    const base = await processPage(p);
+    const src = await processPage(p);
     persist();
     busy(null);
-    await openEdit(p, false, base);
+    await openEdit(p, false, src);
   } catch (err) { fail(err); }
 };
+$('edit-flatten').onclick = async () => {
+  const p = editing.page;
+  const before = snapshot(p);
+  try {
+    if (p.flatten) {
+      p.flatten = false; p.grid = null; dropMarks(p);
+      busy('Turning flattening off…');
+      const src = await processPage(p);
+      persist(); busy(null);
+      await openEdit(p, false, src);
+      toast('Flattening is off for this page.');
+      return;
+    }
+    p.flatten = true; p.grid = null;
+    dropMarks(p); // marks sit at page positions that move when the page is flattened
+    busy('Flattening the page…');
+    const src = await processPage(p);
+    busy(null);
+    const keep = await review(before.out, p.out, 'Flattened. Keep it?');
+    if (keep) { persist(); await openEdit(p, false, src); } else { Object.assign(p, before); await openEdit(p, false); }
+  } catch (err) {
+    Object.assign(p, before);
+    fail(err);
+    if (editing) openEdit(p, false).catch(fail);
+  }
+};
+$('edit-clean').onclick = () => { openClean(editing.page).catch(fail); };
 $('edit-delete').onclick = () => {
   if (!confirm('Delete this page?')) return;
   state.pages = state.pages.filter((p) => p !== editing.page);
@@ -475,6 +632,263 @@ $('edit-retake').onclick = () => {
   $('in-camera').value = ''; $('in-camera').click();
 };
 
+// ---------- clean-up screen ----------
+const cleanCanvas = $('clean-canvas');
+const cview = { s: 1, ox: 0, oy: 0 };
+
+async function openClean(page) {
+  busy('Getting the page ready…');
+  const baseImg = await blobPixels(page.base);
+  const start = page.clean ? JSON.parse(JSON.stringify(page.clean)) : { blue: true, red: true, fingers: true, boxes: [], strokes: [] };
+  cleaning = {
+    page, baseImg, opts: start, eraser: false, stroke: null, before: null, preview: null, result: null,
+    seq: 0, running: null,
+  };
+  cleaning.before = await loadImage(page.cleaned ? await encodeFilter(baseImg, page.filter) : page.out);
+  document.querySelectorAll('#clean .chip[data-opt]').forEach((c) => c.classList.toggle('on', !!start[c.dataset.opt]));
+  $('clean-eraser').classList.toggle('on', false);
+  show('clean');
+  await runClean();
+  busy(null);
+}
+
+/** The page with only the filter (no clean-up): the "before" picture. */
+async function encodeFilter(img, filter) {
+  const c = copyOf(img);
+  return encode(await job('filter', { img: c, filter }, [c.data.buffer]), filter);
+}
+
+const hasClean = (o) => o.blue || o.red || o.fingers || o.boxes.some((b) => b.on) || o.strokes.length > 0;
+
+let cleanTimer;
+function scheduleClean() { clearTimeout(cleanTimer); cleanTimer = setTimeout(() => runClean().catch(fail), 250); }
+
+async function runClean() {
+  const cl = cleaning;
+  if (!cl) return;
+  const my = ++cl.seq;
+  $('clean-status').textContent = 'Cleaning…';
+  const task = (async () => {
+    const c = copyOf(cl.baseImg);
+    const opts = JSON.parse(JSON.stringify(cl.opts));
+    const r = await job('develop', { img: c, clean: hasClean(opts) ? opts : null, filter: cl.page.filter }, [c.data.buffer]);
+    if (my !== cl.seq || cleaning !== cl) return; // a newer run started
+    const out = await encode(r.out, cl.page.filter);
+    const cleaned = r.cleaned ? await encode(r.cleaned, 'base') : null;
+    const img = await loadImage(out);
+    if (cl.preview) releaseImage(cl.preview);
+    cl.preview = img;
+    cl.result = { opts, out, cleaned };
+    const parts = [];
+    if (r.counts) {
+      if (r.counts.blue) parts.push('blue pen');
+      if (r.counts.red) parts.push('red pen');
+      if (r.counts.fingers) parts.push(r.counts.fingers === 1 ? '1 finger' : `${r.counts.fingers} fingers`);
+    }
+    const nb = opts.boxes.filter((b) => b.on).length;
+    if (nb) parts.push(nb === 1 ? '1 marked area' : `${nb} marked areas`);
+    if (opts.strokes.length) parts.push('eraser');
+    $('clean-status').textContent = parts.length ? 'Removed: ' + parts.join(', ') : 'Nothing found to remove.';
+    drawClean();
+  })();
+  cl.running = task;
+  await task;
+}
+
+function layoutClean() {
+  const r = cleanCanvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  cleanCanvas.width = Math.round(r.width * dpr); cleanCanvas.height = Math.round(r.height * dpr);
+  const { width: W, height: H } = cleaning.baseImg;
+  cview.s = Math.min(r.width / W, r.height / H);
+  cview.ox = (r.width - W * cview.s) / 2; cview.oy = (r.height - H * cview.s) / 2;
+  cview.dpr = dpr;
+}
+const cToPage = ([x, y]) => [(x - cview.ox) / cview.s, (y - cview.oy) / cview.s];
+const cToScreen = ([x, y]) => [cview.ox + x * cview.s, cview.oy + y * cview.s];
+
+function drawClean(showBefore) {
+  const cl = cleaning;
+  if (!cl) return;
+  layoutClean();
+  const ctx = cleanCanvas.getContext('2d');
+  ctx.setTransform(cview.dpr, 0, 0, cview.dpr, 0, 0);
+  const { width: W, height: H } = cl.baseImg;
+  ctx.clearRect(0, 0, cleanCanvas.width, cleanCanvas.height);
+  const pic = showBefore ? cl.before : (cl.preview || cl.before);
+  if (pic) ctx.drawImage(pic, cview.ox, cview.oy, W * cview.s, H * cview.s);
+  if (showBefore) return;
+  // Claude's boxes: red = will be removed, grey dashed = kept
+  ctx.font = '600 12px -apple-system, system-ui, sans-serif';
+  for (const b of cl.opts.boxes) {
+    const [x1, y1] = cToScreen([b.box[0], b.box[1]]), [x2, y2] = cToScreen([b.box[2], b.box[3]]);
+    ctx.save();
+    ctx.lineWidth = 2;
+    if (b.on) { ctx.strokeStyle = '#ff5a4f'; ctx.fillStyle = 'rgba(255,90,79,.12)'; ctx.fillRect(x1, y1, x2 - x1, y2 - y1); }
+    else { ctx.strokeStyle = '#9aa7a5'; ctx.setLineDash([5, 4]); }
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const label = (b.on ? '✕ ' : '✓ keep ') + (KIND_NAMES[b.kind] || b.kind);
+    const tw = ctx.measureText(label).width + 10;
+    ctx.fillStyle = b.on ? '#ff5a4f' : '#5d6e6c';
+    ctx.fillRect(x1, Math.max(0, y1 - 18), tw, 18);
+    ctx.fillStyle = '#fff'; ctx.fillText(label, x1 + 5, Math.max(13, y1 - 5));
+    ctx.restore();
+  }
+  // eraser stroke being drawn
+  const st = cl.stroke;
+  if (st && st.pts.length) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,90,79,.55)'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.lineWidth = st.r * 2 * cview.s;
+    ctx.beginPath();
+    st.pts.forEach((p, i) => { const [x, y] = cToScreen(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    if (st.pts.length === 1) { const [x, y] = cToScreen(st.pts[0]); ctx.lineTo(x + 0.1, y); }
+    ctx.stroke(); ctx.restore();
+  }
+}
+
+cleanCanvas.addEventListener('pointerdown', (e) => {
+  const cl = cleaning;
+  if (!cl) return;
+  const p = cToPage(canvasPos(cleanCanvas, e));
+  if (cl.eraser) {
+    cl.stroke = { r: Math.max(6, 14 / cview.s), pts: [p] };
+    cleanCanvas.setPointerCapture(e.pointerId);
+    drawClean();
+    return;
+  }
+  // tap a box: switch between remove and keep
+  const hit = [...cl.opts.boxes].reverse().find((b) =>
+    p[0] >= Math.min(b.box[0], b.box[2]) - 10 && p[0] <= Math.max(b.box[0], b.box[2]) + 10 &&
+    p[1] >= Math.min(b.box[1], b.box[3]) - 24 && p[1] <= Math.max(b.box[1], b.box[3]) + 10);
+  if (hit) { hit.on = !hit.on; drawClean(); scheduleClean(); }
+});
+cleanCanvas.addEventListener('pointermove', (e) => {
+  const cl = cleaning;
+  if (!cl || !cl.stroke) return;
+  cl.stroke.pts.push(cToPage(canvasPos(cleanCanvas, e)));
+  drawClean();
+});
+const endStroke = () => {
+  const cl = cleaning;
+  if (!cl || !cl.stroke) return;
+  cl.opts.strokes.push({ r: cl.stroke.r, pts: cl.stroke.pts.map(([x, y]) => [Math.round(x), Math.round(y)]) });
+  cl.stroke = null;
+  $('clean-undo-stroke').hidden = false;
+  scheduleClean();
+};
+cleanCanvas.addEventListener('pointerup', endStroke);
+cleanCanvas.addEventListener('pointercancel', endStroke);
+
+document.querySelectorAll('#clean .chip[data-opt]').forEach((c) => {
+  c.onclick = () => {
+    const k = c.dataset.opt;
+    cleaning.opts[k] = !cleaning.opts[k];
+    c.classList.toggle('on', cleaning.opts[k]);
+    scheduleClean();
+  };
+});
+$('clean-eraser').onclick = () => {
+  cleaning.eraser = !cleaning.eraser;
+  $('clean-eraser').classList.toggle('on', cleaning.eraser);
+  $('clean-status').textContent = cleaning.eraser ? 'Eraser on: rub over a mark with your finger.' : 'Eraser off.';
+};
+$('clean-undo-stroke').onclick = () => {
+  cleaning.opts.strokes.pop();
+  $('clean-undo-stroke').hidden = cleaning.opts.strokes.length === 0;
+  scheduleClean();
+};
+$('clean-before').onpointerdown = (e) => { e.preventDefault(); drawClean(true); };
+$('clean-before').onpointerup = $('clean-before').onpointerleave = $('clean-before').onpointercancel = () => drawClean(false);
+
+$('clean-cancel').onclick = () => closeClean(false).catch(fail);
+$('clean-keep').onclick = () => closeClean(true).catch(fail);
+
+async function closeClean(keep) {
+  const cl = cleaning;
+  if (!cl) return;
+  if (keep) {
+    clearTimeout(cleanTimer);
+    if (!cl.result || JSON.stringify(cl.result.opts) !== JSON.stringify(cl.opts)) {
+      busy('Cleaning…');
+      await runClean();
+    }
+    const p = cl.page;
+    p.clean = hasClean(cl.opts) ? cl.result.opts : null;
+    p.cleaned = p.clean ? cl.result.cleaned : null;
+    p.out = cl.result.out;
+    persist();
+  }
+  if (cl.preview) releaseImage(cl.preview);
+  if (cl.before) releaseImage(cl.before);
+  cleaning = null;
+  busy(null);
+  await openEdit(cl.page, false);
+}
+
+$('clean-claude').onclick = async () => {
+  const cl = cleaning;
+  const key = pref.get('claudeKey', '');
+  if (!key) {
+    if (confirm('Find marks uses your Claude key. Add it in Settings first?\n\nOpen Settings now?')) openSettings('clean');
+    return;
+  }
+  try {
+    busy('Claude is looking for marks…');
+    // Claude gets a small copy (long side 1568 px): about R0.01 per page with Haiku 5.5.
+    const s = Math.min(1, 1568 / Math.max(cl.baseImg.width, cl.baseImg.height));
+    const c = canvasFrom(cl.baseImg);
+    const small = document.createElement('canvas');
+    small.width = Math.round(cl.baseImg.width * s); small.height = Math.round(cl.baseImg.height * s);
+    small.getContext('2d').drawImage(c, 0, 0, small.width, small.height);
+    const jpeg = await toBlob(small, 'image/jpeg', 0.82);
+    c.width = c.height = 0;
+    const { findMarks } = await import('./marks.js');
+    const marks = await findMarks(key, jpeg, small.width, small.height);
+    small.width = small.height = 0;
+    if (cleaning !== cl) return;
+    const k = 1 / s;
+    cl.opts.boxes = marks.map((m) => ({
+      kind: m.kind, label: m.label,
+      box: [m.box.x1 * k, m.box.y1 * k, m.box.x2 * k, m.box.y2 * k],
+      on: m.kind !== 'signature', // signatures are kept unless you tap them
+    }));
+    busy(null);
+    toast(marks.length ? `Claude found ${marks.length} mark${marks.length > 1 ? 's' : ''}. Tap a box to keep or remove it.` : 'Claude found no handwriting, fingers or stains.', 4500);
+    drawClean();
+    scheduleClean();
+  } catch (err) { fail(err); }
+};
+
+// ---------- settings ----------
+let settingsFrom = 'home';
+async function openSettings(from) {
+  settingsFrom = from || 'home';
+  $('set-key').value = pref.get('claudeKey', '');
+  $('set-key').type = 'password';
+  show('settings');
+  $('set-model').textContent = 'Checking…';
+  try {
+    $('set-model').textContent = (await mlJob('cached')) ? 'Downloaded (works offline).' : 'Not downloaded yet. It downloads the first time you tap Flatten (about 32 MB).';
+  } catch { $('set-model').textContent = 'Unknown.'; }
+}
+$('btn-settings').onclick = () => openSettings('home');
+$('set-show').onclick = () => { $('set-key').type = $('set-key').type === 'password' ? 'text' : 'password'; };
+$('set-save').onclick = () => {
+  const v = $('set-key').value.trim();
+  if (v && !/^sk-ant-/.test(v)) { toast('That does not look like a Claude key. It starts with sk-ant-.'); return; }
+  if (v) pref.set('claudeKey', v); else pref.del('claudeKey');
+  toast(v ? 'Claude key saved on this phone.' : 'Claude key removed.');
+  closeSettings();
+};
+$('set-back').onclick = () => closeSettings();
+$('set-model-delete').onclick = async () => {
+  try { await caches.delete('ps-models-v1'); toast('Flattening model removed from this phone.'); openSettings(settingsFrom); } catch (err) { fail(err); }
+};
+function closeSettings() {
+  if (settingsFrom === 'clean' && cleaning) show('clean'); else { show('home'); renderHome(); }
+}
+
 // ---------- PDF ----------
 let pdfFile = null, pdfUrl = null;
 $('btn-pdf').onclick = async () => {
@@ -483,9 +897,7 @@ $('btn-pdf').onclick = async () => {
     const pages = [];
     for (const p of state.pages) {
       if (p.filter === 'bw') {
-        const img = await loadImage(p.out);
-        const d = pixels(img, 5000);
-        releaseImage(img);
+        const d = await blobPixels(p.out);
         pages.push({ kind: 'bw', rgba: d.data, width: d.width, height: d.height, wPt: p.pt[0], hPt: p.pt[1] });
       } else {
         pages.push({ kind: 'jpeg', bytes: new Uint8Array(await p.out.arrayBuffer()), wPt: p.pt[0], hPt: p.pt[1] });
@@ -522,7 +934,10 @@ $('tip-close').onclick = () => { $('install-tip').hidden = true; pref.set('tipDo
 (async () => {
   try {
     const d = await loadDraft();
-    if (d && Array.isArray(d.pages)) { state.pages = d.pages.filter((p) => p.out && p.base && p.photo); state.title = d.title || ''; }
+    if (d && Array.isArray(d.pages)) {
+      state.pages = d.pages.filter((p) => p.out && p.base && p.photo);
+      state.title = d.title || '';
+    }
   } catch (err) { console.warn('Could not load saved pages', err); }
   renderHome();
   try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch { /* ignore */ }

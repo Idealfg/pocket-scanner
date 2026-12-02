@@ -144,3 +144,44 @@ button.primary.small { border-radius: 999px; }
   box-shadow: 0 6px 24px rgba(0,0,0,.3); font-size: 15px;
 }
 .toast[hidden] { display: none; }
+
+/* ---- stage 2: book, flatten, clean-up, settings ---- */
+.icon-btn { background: none; border: 0; padding: 6px; color: var(--fg); cursor: pointer; display: inline-flex; }
+.icon-btn svg { width: 24px; height: 24px; }
+
+.crop-options { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; padding: 6px 12px 0; }
+.crop-options .seg { margin: 0; }
+.seg.disabled { opacity: .35; pointer-events: none; }
+.chip {
+  border: 1px solid #34413e; background: #1d2725; color: #b8c7c4; border-radius: 999px;
+  padding: 8px 14px; font-size: 14px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  white-space: nowrap;
+}
+.chip svg { width: 18px; height: 18px; }
+.chip.on { background: #e8f0ef; color: #0d1413; border-color: #e8f0ef; }
+.chip:disabled { opacity: .35; }
+.chips { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; padding: 4px 12px; }
+
+.toolbar { display: flex; justify-content: space-around; padding: 8px 6px calc(8px + var(--safe-b)); }
+.tool {
+  background: none; border: 0; color: #c9d6d3; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 4px; min-width: 60px; border-radius: 12px;
+}
+.tool svg { width: 24px; height: 24px; }
+.tool.on { color: #2bd9c5; background: rgba(43,217,197,.1); }
+
+.review-bar { display: none; padding: 6px 0 0; }
+.review-bar p { margin: 0; text-align: center; font-weight: 600; }
+#edit.reviewing .review-bar { display: block; }
+#edit.reviewing .toolbar, #edit.reviewing .filters, #edit.reviewing .bar button { visibility: hidden; }
+#review-before.on, #clean-before:active { background: #e8f0ef; color: #0d1413; }
+
+#clean-canvas { width: 100%; height: 100%; touch-action: none; display: block; }
+.status { margin: 2px 16px 4px; text-align: center; font-size: 13.5px; color: #b8c7c4; min-height: 19px; }
+
+.set-h { font-size: 15px; margin: 18px 0 4px; }
+.small-text { font-size: 13.5px; margin: 0 0 10px; line-height: 1.45; }
+.key-row { display: flex; gap: 8px; margin-bottom: 10px; }
+.key-row input { flex: 1; min-width: 0; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font-size: 16px; font-family: ui-monospace, Menlo, monospace; }
+button.wide { width: 100%; }
+.about { margin-top: 28px; }
