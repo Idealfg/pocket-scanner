@@ -560,7 +560,9 @@
     cv.resize(rgba, small, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA);
     const sd = small.data, N = sw * sh;
     const luma = new cv.Mat(sh, sw, cv.CV_8UC1), ld = luma.data;
-    for (let i = 0, j = 0; i < N; i++, j += 4) ld[i] = (sd[j] * 77 + sd[j + 1] * 150 + sd[j + 2] * 29) >> 8;
+    // Brightness = the brightest colour channel, not luma: paper under a blue or yellow light stays bright in
+    // its own colour, while ink is dark in every channel.
+    for (let i = 0, j = 0; i < N; i++, j += 4) ld[i] = Math.max(sd[j], sd[j + 1], sd[j + 2]);
     const localMax = new cv.Mat();
     const kb = odd(Math.min(sw, 69 * scale)); // about 35 mm: wider than any letter
     const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kb, kb));
@@ -568,12 +570,36 @@
     const mask = new cv.Mat(sh, sw, cv.CV_32FC1), md = mask.data32F, lm = localMax.data;
     let exd = null, exS = null;
     if (exclude) { exS = new cv.Mat(); cv.resize(exclude, exS, new cv.Size(sw, sh), 0, 0, cv.INTER_LINEAR); exd = exS.data; }
+    // Paper may be tinted by the light (blue daylight, yellow lamp), so "paper" is not "grey": it is
+    // bright for its neighbourhood AND the same colour as the bright pixels around it. A tinted patch
+    // then counts as paper and is divided away; a highlighter stroke or a coloured mark differs from its
+    // surroundings and stays (FG, 2 Dec 2026: a blue light patch on a till slip survived every filter).
+    const cand = new cv.Mat(sh, sw, cv.CV_32FC1), cd = cand.data32F;
+    for (let i = 0; i < N; i++) cd[i] = ld[i] >= 0.82 * lm[i] && ld[i] > 40 && !(exd && exd[i]) ? 1 : 0;
+    const sc = Math.max(2, kb / 2);
+    const cden = new cv.Mat();
+    cv.GaussianBlur(cand, cden, new cv.Size(0, 0), sc);
+    const avg = [];
+    for (let c = 0; c < 3; c++) {
+      const v = new cv.Mat(sh, sw, cv.CV_32FC1), vd = v.data32F, a = new cv.Mat();
+      for (let i = 0, j = c; i < N; i++, j += 4) vd[i] = sd[j] * cd[i];
+      cv.GaussianBlur(v, a, new cv.Size(0, 0), sc);
+      const ad = a.data32F, dd = cden.data32F;
+      for (let i = 0; i < N; i++) ad[i] = dd[i] > 1e-3 ? ad[i] / dd[i] : sd[i * 4 + c];
+      avg.push(a); v.delete();
+    }
+    const a0 = avg[0].data32F, a1 = avg[1].data32F, a2 = avg[2].data32F;
     let paper = 0;
     for (let i = 0, j = 0; i < N; i++, j += 4) {
-      const mx = Math.max(sd[j], sd[j + 1], sd[j + 2]), mn = Math.min(sd[j], sd[j + 1], sd[j + 2]);
-      const ok = ld[i] >= 0.82 * lm[i] && mx - mn < 60 && ld[i] > 40 && !(exd && exd[i]);
+      let ok = cd[i] === 1;
+      if (ok) {
+        const y = (sd[j] + sd[j + 1] + sd[j + 2]) / 3, ay = (a0[i] + a1[i] + a2[i]) / 3;
+        const diff = Math.max(Math.abs(sd[j] - y - (a0[i] - ay)), Math.abs(sd[j + 1] - y - (a1[i] - ay)), Math.abs(sd[j + 2] - y - (a2[i] - ay)));
+        ok = diff < 45;
+      }
       md[i] = ok ? 1 : 0; paper += md[i];
     }
+    free(cand, cden, ...avg);
     const out = [];
     const tw = Math.max(16, Math.round(sw / 4)), thh = Math.max(16, Math.round(sh / 4));
     const s1 = Math.max(1.5, 16.5 * scale), s2 = Math.max(2, tw / 6);
@@ -673,7 +699,7 @@
     for (let i = 0; i < d.length; i += 4) {
       const r = d[i], g = d[i + 1], b = d[i + 2];
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      const t = Math.min(1, Math.max(0, (sat - 50) / 60));
+      const t = Math.min(1, Math.max(0, (sat - 70) / 70));
       const k = t * t * (3 - 2 * t) * boost;
       const y = (r * 77 + g * 150 + b * 29) >> 8;
       d[i] = clamp(y + (r - y) * k); d[i + 1] = clamp(y + (g - y) * k); d[i + 2] = clamp(y + (b - y) * k);
