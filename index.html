@@ -45,11 +45,12 @@
     </div>
     <footer class="actions">
       <button id="btn-photos" class="secondary">Photos</button>
+      <button id="btn-batch" class="secondary">Batch</button>
       <button id="btn-camera" class="primary big">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3v11H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
         <span id="btn-camera-label">Take photo</span>
       </button>
-      <button id="btn-pdf" class="secondary" disabled>Make PDF</button>
+      <button id="btn-pdf" class="secondary" disabled>PDF</button>
     </footer>
   </section>
 
@@ -62,11 +63,22 @@
     </header>
     <div class="stage" id="crop-stage"><canvas id="crop-canvas"></canvas></div>
     <div class="crop-options">
-      <div class="seg" id="size-seg" role="radiogroup" aria-label="Page size">
-        <button data-size="a4" class="on">A4</button>
-        <button data-size="letter">Letter</button>
-        <button data-size="auto">Fit</button>
-      </div>
+      <label class="size-pick">
+        <span class="sr-only">Document size</span>
+        <select id="size-select" aria-label="Document size">
+          <option value="a4">A4</option>
+          <option value="letter">Letter</option>
+          <option value="legal">Legal</option>
+          <option value="a5">A5</option>
+          <option value="a6">A6</option>
+          <option value="slip80">Slip 80 mm (length measured)</option>
+          <option value="slip58">Slip 58 mm (length measured)</option>
+          <option value="id">ID card / licence (85.6 × 54 mm)</option>
+          <option value="passport">Passport / ID book page (125 × 88 mm)</option>
+          <option value="card">Business card (90 × 50 mm)</option>
+          <option value="auto">Fit page (as photographed)</option>
+        </select>
+      </label>
       <button id="crop-book" class="chip" aria-pressed="false">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2zM12 6v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
         Book: 2 pages
@@ -127,6 +139,17 @@
     </footer>
   </section>
 
+  <!-- BATCH CAMERA: photo after photo, each one a page -->
+  <section id="batch" class="screen dark">
+    <div class="cam-wrap"><video id="batch-video" playsinline muted autoplay></video><div id="batch-flash" class="flash"></div></div>
+    <p class="status" id="batch-status">Point at a page and tap the round button. Each photo becomes a page.</p>
+    <footer class="cam-bar">
+      <button id="batch-done" class="ghost">Done</button>
+      <button id="batch-shoot" class="shutter" aria-label="Take photo"><span></span></button>
+      <div class="cam-last"><img id="batch-last" alt=""><span id="batch-count">0</span></div>
+    </footer>
+  </section>
+
   <!-- SETTINGS -->
   <section id="settings" class="screen">
     <header class="bar">
@@ -135,10 +158,10 @@
       <span class="spacer"></span>
     </header>
     <div class="content">
-      <h3 class="set-h">Claude key (for "Find marks")</h3>
-      <p class="muted small-text">Claude finds handwriting, signatures, fingers and stains. It only returns where they are; your phone removes them. About R0.01 per page, from your Claude credits. The key stays on this phone.</p>
+      <h3 class="set-h">Examplr password (for "Find marks")</h3>
+      <p class="muted small-text">Find marks sends a small copy of the page to the Examplr server, where Claude finds handwriting, signatures, fingers and stains. Claude only returns where they are; your phone removes them. The password stays on this phone.</p>
       <div class="key-row">
-        <input id="set-key" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false" autocapitalize="off">
+        <input id="set-key" type="password" placeholder="Password" autocomplete="off" spellcheck="false" autocapitalize="off">
         <button id="set-show" class="secondary small">Show</button>
       </div>
       <button id="set-save" class="primary big wide">Save</button>

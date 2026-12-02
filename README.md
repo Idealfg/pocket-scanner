@@ -19,9 +19,19 @@ Photos never leave the phone.
   then offline). It only moves pixels, so it cannot change letters. Always shown before/after with Keep or Undo.
 - **Clean up**: removes blue and red pen, fingers at the page edge, and anything you rub out with the eraser;
   fills with the paper colour. Printed coloured shapes (headings, logos) and black print under pen lines are kept.
-- **Find marks (Claude)**: optional. Sends a small copy of the page to Claude Haiku 5.5 with your own key
-  (Settings, stored on the phone). Claude only returns boxes for handwriting, signatures, fingers and stains;
-  the phone removes them. Signatures are kept unless you tap them. About R0.01 per page.
+- **Find marks (Claude)**: optional. Sends a small copy of the page to the Examplr server
+  (`https://review.examplr.co.za/api/scanner/marks`, factory repo `apps/dash/app/api/scanner/marks`), where
+  Claude Haiku 5.5 finds handwriting, signatures, fingers and stains. The server holds the Claude key; the phone
+  holds only the Examplr password (Settings). Claude only returns boxes; the phone removes them. Signatures are
+  kept unless you tap them. About R0.01 per page; the server has its own $20 monthly limit.
+
+## Stage 3 (sizes and batch)
+- **Sizes** on the crop screen: A4, Letter, Legal, A5, A6, till slips 80 mm and 58 mm wide (the length is
+  measured from the photo), ID card / licence (85.6 x 54 mm), passport / ID book page (125 x 88 mm), business
+  card (90 x 50 mm), or Fit page. A long thin page is set to Slip 80 mm and a card-shaped one to ID card by itself.
+  Small documents get up to 400 dots per inch.
+- **Batch**: the camera stays open; every tap adds a page to the same document, straightened in the background.
+- Hosted at https://examplr.co.za/scanner (backup copy: https://idealfg.github.io/pocket-scanner/).
 
 ## How it works
 | File | Job |
@@ -31,7 +41,7 @@ Photos never leave the phone.
 | `pdf-build.js` | Builds the PDF with pdf-lib. |
 | `app.js`, `store.js` | Screens, camera input, crop handles, IndexedDB storage. |
 | `ml-worker.js` | Runs the UVDoc flattening model with ONNX Runtime Web (WASM, one thread); caches the model. |
-| `marks.js` | "Find marks": Claude Haiku 5.5 via the official SDK (`vendor/claude.js`, built with esbuild from `@anthropic-ai/sdk` + zod). |
+| `marks.js` | "Find marks": posts the page to the Examplr server with the password header `x-scanner-code`. (`vendor/claude.js` is no longer used.) |
 | `sw.js` | Offline cache. Bump `VERSION` on every release. |
 
 ## Tests

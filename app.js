@@ -166,13 +166,14 @@ async function buildBase(page) {
   if (page.book && r.spine) page.book.spine = r.spine;
   page.base = await encode(r.base, 'base');
   page.pt = r.pt;
+  page.dpi = r.dpi;
   return r.base;
 }
 
 /** Straight page -> clean-up -> filter. Fills page.cleaned and page.out. Returns the filter's source pixels. */
 async function develop(page, baseImg) {
   const c = copyOf(baseImg);
-  const r = await job('develop', { img: c, clean: page.clean || null, filter: page.filter }, [c.data.buffer]);
+  const r = await job('develop', { img: c, clean: page.clean || null, filter: page.filter, dpi: page.dpi }, [c.data.buffer]);
   page.out = await encode(r.out, page.filter);
   page.cleaned = r.cleaned ? await encode(r.cleaned, 'base') : null;
   return r.cleaned || baseImg;
@@ -290,6 +291,98 @@ $('in-photos').onchange = async (e) => {
   } catch (err) { fail(err); }
 };
 
+// ---------- batch camera: photo after photo, each one a page ----------
+let batch = null; // { stream, queue, count, pending, failed, lastUrl }
+$('btn-batch').onclick = () => openBatch().catch(fail);
+
+async function openBatch() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('This browser cannot keep the camera open. Use Take photo.', 4000);
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 } },
+    });
+  } catch (err) {
+    toast('The camera did not open (' + (err.name || 'error') + '). Allow the camera for this page, or use Take photo.', 5000);
+    return;
+  }
+  const v = $('batch-video');
+  v.srcObject = stream;
+  try { await v.play(); } catch { /* autoplay attribute covers it */ }
+  batch = { stream, queue: Promise.resolve(), count: 0, pending: 0, failed: 0, lastUrl: null };
+  $('batch-count').textContent = '0';
+  $('batch-last').removeAttribute('src');
+  $('batch-status').textContent = 'Point at a page and tap the round button. Each photo becomes a page.';
+  show('batch');
+}
+
+function batchStatus() {
+  const b = batch;
+  if (!b) return;
+  $('batch-status').textContent = b.pending
+    ? `${b.count} photo${b.count > 1 ? 's' : ''} · straightening ${b.pending}… keep going`
+    : `${b.count} page${b.count === 1 ? '' : 's'} ready. Take the next one, or tap Done.`;
+}
+
+$('batch-shoot').onclick = async () => {
+  const b = batch, v = $('batch-video');
+  if (!b || !v.videoWidth) return;
+  const f = $('batch-flash'); f.classList.add('on'); setTimeout(() => f.classList.remove('on'), 60);
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  const blob = await toBlob(c, 'image/jpeg', 0.92);
+  c.width = c.height = 0;
+  b.count++; b.pending++;
+  $('batch-count').textContent = String(b.count);
+  if (b.lastUrl) URL.revokeObjectURL(b.lastUrl);
+  b.lastUrl = URL.createObjectURL(blob);
+  $('batch-last').src = b.lastUrl;
+  batchStatus();
+  b.queue = b.queue.then(() => addBatchPage(blob))
+    .catch((err) => { b.failed++; console.error(err); })
+    .finally(() => { b.pending--; batchStatus(); });
+};
+
+async function addBatchPage(blob) {
+  const page = newPage(await preparePhoto(new File([blob], 'batch.jpg', { type: 'image/jpeg' })));
+  const img = await loadImage(page.photo);
+  const det = await detect(img, page.photoW);
+  releaseImage(img);
+  page.corners = det.corners;
+  const s = det.found && suggestSize(page.corners);
+  if (s) page.size = s;
+  await processPage(page);
+  state.pages.push(page);
+  if (!state.title) state.title = defaultTitle();
+  persist();
+}
+
+function stopBatchCamera(b) {
+  b.stream.getTracks().forEach((t) => t.stop());
+  $('batch-video').srcObject = null;
+}
+$('batch-done').onclick = async () => {
+  const b = batch;
+  if (!b) return;
+  batch = null;
+  stopBatchCamera(b);
+  if (b.pending) busy(`Saving ${b.pending} more page${b.pending > 1 ? 's' : ''}…`);
+  await b.queue;
+  busy(null);
+  if (b.lastUrl) URL.revokeObjectURL(b.lastUrl);
+  show('home'); renderHome();
+  if (b.count) toast(`${b.count - b.failed} page${b.count - b.failed === 1 ? '' : 's'} added${b.failed ? `, ${b.failed} failed` : ''}. Tap a page to fix its edges or filter.`, 4000);
+};
+// Let the camera go when the app goes to the background; Done still saves the pages.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && batch) { stopBatchCamera(batch); $('batch-status').textContent = 'Camera paused. Tap Done to save the pages.'; }
+});
+
 // ---------- crop screen ----------
 const cropCanvas = $('crop-canvas');
 const view = { s: 1, ox: 0, oy: 0, dpr: 1 };
@@ -312,7 +405,16 @@ async function openCrop(page, isNew) {
   $('crop-msg').textContent = auto && !auto.found
     ? 'No page edges found. Drag the corners.'
     : 'Drag the corners to the page edges';
-  document.querySelectorAll('#size-seg button').forEach((b) => b.classList.toggle('on', b.dataset.size === page.size));
+  if (isNew && auto && auto.found) {
+    const s = suggestSize(page.corners);
+    if (s) {
+      // a slip or a card is never an open book
+      cropping.book = false;
+      page.size = s;
+      toast(s === 'id' ? 'Looks like a card: size set to ID card.' : 'Looks like a slip: size set to Slip 80 mm. Change it below if needed.', 3500);
+    }
+  }
+  $('size-select').value = page.size;
   renderBookToggle();
   show('crop');
   requestAnimationFrame(drawCrop);
@@ -323,7 +425,7 @@ function renderBookToggle() {
   $('crop-book').classList.toggle('on', on);
   $('crop-book').setAttribute('aria-pressed', on ? 'true' : 'false');
   $('crop-book').disabled = !cropping.isNew && !cropping.page.book; // a single page cannot turn into two later
-  $('size-seg').classList.toggle('disabled', on);
+  $('size-select').disabled = on;
   if (cropping.corners) drawCrop();
 }
 
@@ -430,13 +532,23 @@ cropCanvas.addEventListener('pointerup', endDrag);
 cropCanvas.addEventListener('pointercancel', endDrag);
 window.addEventListener('resize', () => { if (cropping) drawCrop(); if (cleaning) drawClean(); });
 
-document.querySelectorAll('#size-seg button').forEach((b) => {
-  b.onclick = () => {
-    if (cropping.book) return;
-    cropping.page.size = b.dataset.size; pref.set('size', b.dataset.size);
-    document.querySelectorAll('#size-seg button').forEach((x) => x.classList.toggle('on', x === b));
-  };
-});
+$('size-select').onchange = (e) => {
+  if (!cropping || cropping.book) return;
+  const v = e.target.value;
+  cropping.page.size = v;
+  // Paper sizes are remembered for the next scan; slips and cards are chosen per page.
+  if (['a4', 'letter', 'legal', 'a5', 'a6', 'auto'].includes(v)) pref.set('size', v);
+};
+
+/** Long and thin = till slip; card-shaped = ID card. Same rule as ScanCore.suggestSize. */
+function suggestSize(c) {
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const w = (d(c[0], c[1]) + d(c[3], c[2])) / 2, h = (d(c[0], c[3]) + d(c[1], c[2])) / 2;
+  const r = Math.max(w, h) / Math.max(1, Math.min(w, h));
+  if (r >= 2.0) return 'slip80';
+  if (r >= 1.54 && r <= 1.64) return 'id';
+  return null;
+}
 $('crop-book').onclick = () => {
   cropping.book = !cropping.book;
   if (cropping.isNew) pref.set('book', cropping.book ? '1' : '0');
@@ -527,7 +639,7 @@ async function renderFilters() {
   }
   // previews are made from a small copy of the page
   const src = copyOf(editing.srcImg);
-  const prev = await job('previews', { img: src, width: 128 }, [src.data.buffer]);
+  const prev = await job('previews', { img: src, width: 128, dpi: editing.page.dpi }, [src.data.buffer]);
   for (const f of FILTER_ORDER) {
     const c = tiles[f], p = prev[f];
     const pc = canvasFrom(p);
@@ -544,7 +656,7 @@ async function chooseFilter(f) {
   if (page.filter === f) return;
   busy('Applying filter…');
   const src = copyOf(editing.srcImg);
-  const out = await job('filter', { img: src, filter: f }, [src.data.buffer]);
+  const out = await job('filter', { img: src, filter: f, dpi: page.dpi }, [src.data.buffer]);
   page.filter = f; pref.set('filter', f);
   page.out = await encode(out, f);
   persist();
@@ -644,7 +756,7 @@ async function openClean(page) {
     page, baseImg, opts: start, eraser: false, stroke: null, before: null, preview: null, result: null,
     seq: 0, running: null,
   };
-  cleaning.before = await loadImage(page.cleaned ? await encodeFilter(baseImg, page.filter) : page.out);
+  cleaning.before = await loadImage(page.cleaned ? await encodeFilter(baseImg, page.filter, page.dpi) : page.out);
   document.querySelectorAll('#clean .chip[data-opt]').forEach((c) => c.classList.toggle('on', !!start[c.dataset.opt]));
   $('clean-eraser').classList.toggle('on', false);
   show('clean');
@@ -653,9 +765,9 @@ async function openClean(page) {
 }
 
 /** The page with only the filter (no clean-up): the "before" picture. */
-async function encodeFilter(img, filter) {
+async function encodeFilter(img, filter, dpi) {
   const c = copyOf(img);
-  return encode(await job('filter', { img: c, filter }, [c.data.buffer]), filter);
+  return encode(await job('filter', { img: c, filter, dpi }, [c.data.buffer]), filter);
 }
 
 const hasClean = (o) => o.blue || o.red || o.fingers || o.boxes.some((b) => b.on) || o.strokes.length > 0;
@@ -671,7 +783,7 @@ async function runClean() {
   const task = (async () => {
     const c = copyOf(cl.baseImg);
     const opts = JSON.parse(JSON.stringify(cl.opts));
-    const r = await job('develop', { img: c, clean: hasClean(opts) ? opts : null, filter: cl.page.filter }, [c.data.buffer]);
+    const r = await job('develop', { img: c, clean: hasClean(opts) ? opts : null, filter: cl.page.filter, dpi: cl.page.dpi }, [c.data.buffer]);
     if (my !== cl.seq || cleaning !== cl) return; // a newer run started
     const out = await encode(r.out, cl.page.filter);
     const cleaned = r.cleaned ? await encode(r.cleaned, 'base') : null;
@@ -828,14 +940,14 @@ async function closeClean(keep) {
 
 $('clean-claude').onclick = async () => {
   const cl = cleaning;
-  const key = pref.get('claudeKey', '');
+  const key = pref.get('scannerCode', '');
   if (!key) {
-    if (confirm('Find marks uses your Claude key. Add it in Settings first?\n\nOpen Settings now?')) openSettings('clean');
+    if (confirm('Find marks needs the Examplr password. Add it in Settings first?\n\nOpen Settings now?')) openSettings('clean');
     return;
   }
   try {
     busy('Claude is looking for marks…');
-    // Claude gets a small copy (long side 1568 px): about R0.01 per page with Haiku 5.5.
+    // The Examplr server gets a small copy (long side 1568 px); Claude Haiku 5.5 there, about R0.01 per page.
     const s = Math.min(1, 1568 / Math.max(cl.baseImg.width, cl.baseImg.height));
     const c = canvasFrom(cl.baseImg);
     const small = document.createElement('canvas');
@@ -864,7 +976,7 @@ $('clean-claude').onclick = async () => {
 let settingsFrom = 'home';
 async function openSettings(from) {
   settingsFrom = from || 'home';
-  $('set-key').value = pref.get('claudeKey', '');
+  $('set-key').value = pref.get('scannerCode', '');
   $('set-key').type = 'password';
   show('settings');
   $('set-model').textContent = 'Checking…';
@@ -876,9 +988,9 @@ $('btn-settings').onclick = () => openSettings('home');
 $('set-show').onclick = () => { $('set-key').type = $('set-key').type === 'password' ? 'text' : 'password'; };
 $('set-save').onclick = () => {
   const v = $('set-key').value.trim();
-  if (v && !/^sk-ant-/.test(v)) { toast('That does not look like a Claude key. It starts with sk-ant-.'); return; }
-  if (v) pref.set('claudeKey', v); else pref.del('claudeKey');
-  toast(v ? 'Claude key saved on this phone.' : 'Claude key removed.');
+  if (v) pref.set('scannerCode', v); else pref.del('scannerCode');
+  pref.del('claudeKey'); // the old direct-to-Claude key is no longer used
+  toast(v ? 'Password saved on this phone.' : 'Password removed.');
   closeSettings();
 };
 $('set-back').onclick = () => closeSettings();

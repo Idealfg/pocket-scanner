@@ -49,6 +49,13 @@ function run(cv) {
     const i = (y * 3308 + x) * 4; sd[i] *= f; sd[i + 1] *= f; sd[i + 2] *= f;
   }
   place(cv, spread, 4032, 3024, [[300, 380], [3760, 330], [3820, 2700], [240, 2760]], 'book-photo');
+
+  // 3. a till slip: 80 mm wide, long and thin
+  const slip = new cv.Mat(2400, 630, cv.CV_8UC4, new cv.Scalar(250, 250, 246, 255));
+  cv.putText(slip, 'SPAR KLOOF', new cv.Point(150, 120), cv.FONT_HERSHEY_SIMPLEX, 1.4, new cv.Scalar(20, 20, 20, 255), 3, cv.LINE_AA);
+  for (let i = 0; i < 30; i++) cv.putText(slip, `Item ${i + 1} ........ R${(12 + i * 3.5).toFixed(2)}`, new cv.Point(40, 240 + i * 62), cv.FONT_HERSHEY_SIMPLEX, 0.9, new cv.Scalar(40, 40, 40, 255), 2, cv.LINE_AA);
+  place(cv, slip, 3024, 4032, [[1150, 300], [1880, 330], [1860, 3700], [1120, 3680]], 'slip-photo');
+  slip.delete();
   [L, R, spread].forEach((m) => m.delete());
 }
 if (cvm.Mat) run(cvm); else cvm.onRuntimeInitialized = () => { run(cvm); process.exit(0); };

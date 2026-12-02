@@ -7,10 +7,20 @@
 
   // Output resolution: 200 dots per inch.
   const DPI = 200;
+  // Standard sizes, short side x long side. The page turns landscape when the photo shows it wider than tall.
+  const mm = (a, b) => ({ wIn: a / 25.4, hIn: b / 25.4 });
   const PAGE_SIZES = {
-    a4: { wIn: 210 / 25.4, hIn: 297 / 25.4 },
+    a4: mm(210, 297),
     letter: { wIn: 8.5, hIn: 11 },
+    legal: { wIn: 8.5, hIn: 14 },
+    a5: mm(148, 210),
+    a6: mm(105, 148),
+    id: mm(53.98, 85.6),     // ID-1 card: SA smart ID, driver's licence card, bank cards
+    passport: mm(88, 125),   // ID-3: passport page, green ID book page
+    card: mm(50, 90),        // business card (South African size)
   };
+  // Till slips: a standard paper width; the length is measured from the photo.
+  const SLIP_WIDTHS_MM = { slip80: 80, slip58: 58 };
   const FILTERS = ['original', 'magic', 'noshadow', 'lighten', 'gray', 'bw'];
 
   const odd = (n) => { n = Math.max(3, Math.round(n)); return n % 2 ? n : n + 1; };
@@ -193,12 +203,28 @@
     if (PAGE_SIZES[mode]) {
       ({ wIn, hIn } = PAGE_SIZES[mode]);
       if (landscape) [wIn, hIn] = [hIn, wIn];
+    } else if (SLIP_WIDTHS_MM[mode]) {
+      // slip: the standard width, and the length in the same proportion as the photo shows
+      const short = SLIP_WIDTHS_MM[mode] / 25.4, long = (short * Math.max(w, h)) / Math.max(1, Math.min(w, h));
+      [wIn, hIn] = landscape ? [long, short] : [short, long];
     } else {
       // "auto": keep the measured proportions, long side as long as A4.
       const long = PAGE_SIZES.a4.hIn;
       if (w >= h) { wIn = long; hIn = (long * h) / w; } else { hIn = long; wIn = (long * w) / h; }
     }
-    return { px: [Math.round(wIn * DPI), Math.round(hIn * DPI)], pt: [wIn * 72, hIn * 72] };
+    // Small documents (cards, slips) get more dots per inch, so the long side has at least 1600 pixels.
+    const dpi = Math.min(400, Math.max(DPI, 1600 / Math.max(wIn, hIn)));
+    return { px: [Math.round(wIn * dpi), Math.round(hIn * dpi)], pt: [wIn * 72, hIn * 72], dpi };
+  }
+
+  /** A size to suggest from the page's shape: long and thin = slip, card-shaped = ID card. */
+  function suggestSize(corners) {
+    const [tl, tr, br, bl] = corners;
+    const w = (dist(tl, tr) + dist(bl, br)) / 2, h = (dist(tl, bl) + dist(tr, br)) / 2;
+    const r = Math.max(w, h) / Math.max(1, Math.min(w, h));
+    if (r >= 2.0) return 'slip80';
+    if (r >= 1.54 && r <= 1.64) return 'id';
+    return null;
   }
 
   /** Rotate a Mat in place by 0/90/180/270 degrees clockwise. Returns a new Mat. */
@@ -215,7 +241,7 @@
   /** Straighten the page: pull the 4 corners out to a flat rectangle. Returns RGBA ImageData-like. */
   function warpPage(cv, img, corners, sizeMode, rotation) {
     const src = cv.matFromImageData(img);
-    const { px } = pageSize(corners, sizeMode);
+    const { px, dpi } = pageSize(corners, sizeMode);
     const [w, h] = px;
     const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flat());
     // Trim a hair (0.5%) off every side so no table shows at the page edge.
@@ -226,6 +252,7 @@
     cv.warpPerspective(src, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
     const rot = rotateMat(cv, out, rotation || 0);
     const res = toImage(rot);
+    res.dpi = dpi;
     free(src, from, to, M, out, rot);
     return res;
   }
@@ -387,10 +414,10 @@
    * Returns { img, counts: { blue, red, fingers } }.
    */
   function cleanPage(cv, img, opts) {
-    const scale = img.width / 1654;
+    const scale = (opts.dpi || 200) / 200; // 1.0 at 200 dots per inch
     const W = img.width, H = img.height;
     const m = cv.matFromImageData(img);
-    const norm = removeShadow(cv, m);
+    const norm = removeShadow(cv, m, scale);
     const fill = new cv.Mat(H, W, cv.CV_8UC1, new cv.Scalar(0)); // 255 = replace with paper
     const counts = { blue: 0, red: 0, fingers: 0 };
     const rgb = new cv.Mat(), hsv = new cv.Mat();
@@ -454,9 +481,21 @@
       const x1 = Math.max(0, Math.floor(Math.min(b.box[0], b.box[2]) - pad)), x2 = Math.min(W, Math.ceil(Math.max(b.box[0], b.box[2]) + pad));
       const y1 = Math.max(0, Math.floor(Math.min(b.box[1], b.box[3]) - pad)), y2 = Math.min(H, Math.ceil(Math.max(b.box[1], b.box[3]) + pad));
       const f = fill.data;
+      // A box round a coloured mark (a red line through print, a blue circle): remove only the colour, keep black print.
+      let ink = 0, coloured = 0;
+      for (let y = y1; y < y2; y += 2) for (let x = x1; x < x2; x += 2) {
+        const j = (y * W + x) * 4, L = (nd[j] * 77 + nd[j + 1] * 150 + nd[j + 2] * 29) >> 8;
+        if (L < 215) { ink++; if (Math.max(nd[j], nd[j + 1], nd[j + 2]) - Math.min(nd[j], nd[j + 1], nd[j + 2]) > 60) coloured++; }
+      }
+      const colourOnly = b.kind !== 'finger' && ink > 0 && coloured / ink > 0.25;
       for (let y = y1; y < y2; y++) for (let x = x1; x < x2; x++) {
         const i = y * W + x, j = i * 4;
         const L = (nd[j] * 77 + nd[j + 1] * 150 + nd[j + 2] * 29) >> 8;
+        if (colourOnly) {
+          const sat = Math.max(nd[j], nd[j + 1], nd[j + 2]) - Math.min(nd[j], nd[j + 1], nd[j + 2]);
+          if (L < 235 && sat > 45) f[i] = 255;
+          continue;
+        }
         if (b.kind === 'finger') f[i] = 255;                 // the whole box
         else if (b.kind === 'stain') { if (L > 120) f[i] = 255; } // keep dark print, clear the stain
         else if (L < 215) f[i] = 255;                        // handwriting: the ink inside the box
@@ -489,7 +528,7 @@
       }
     }
     // Fill: paper colour estimated with the marks left out.
-    const { bgs } = paperBackground(cv, m, fill);
+    const { bgs } = paperBackground(cv, m, fill, scale);
     const md = m.data, f = fill.data, b0 = bgs[0].data, b1 = bgs[1].data, b2 = bgs[2].data;
     for (let i = 0; i < f.length; i++) {
       if (!f[i]) continue;
@@ -514,7 +553,7 @@
    * 3. Spread the paper colour into the gaps with a weighted blur (normalised convolution),
    * once at a fine scale and once at a coarse scale for big gaps.
    */
-  function paperBackground(cv, rgba, exclude) {
+  function paperBackground(cv, rgba, exclude, scale = 1) {
     const W = rgba.cols, H = rgba.rows;
     const sw = Math.max(48, Math.round(W / 4)), sh = Math.max(48, Math.round((H * sw) / W));
     const small = new cv.Mat();
@@ -523,7 +562,7 @@
     const luma = new cv.Mat(sh, sw, cv.CV_8UC1), ld = luma.data;
     for (let i = 0, j = 0; i < N; i++, j += 4) ld[i] = (sd[j] * 77 + sd[j + 1] * 150 + sd[j + 2] * 29) >> 8;
     const localMax = new cv.Mat();
-    const kb = odd(sw / 6);
+    const kb = odd(Math.min(sw, 69 * scale)); // about 35 mm: wider than any letter
     const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kb, kb));
     cv.dilate(luma, localMax, kernel);
     const mask = new cv.Mat(sh, sw, cv.CV_32FC1), md = mask.data32F, lm = localMax.data;
@@ -537,7 +576,7 @@
     }
     const out = [];
     const tw = Math.max(16, Math.round(sw / 4)), thh = Math.max(16, Math.round(sh / 4));
-    const s1 = sw / 25, s2 = tw / 6;
+    const s1 = Math.max(1.5, 16.5 * scale), s2 = Math.max(2, tw / 6);
     const den1 = new cv.Mat(), maskT = new cv.Mat(), den2T = new cv.Mat(), den2 = new cv.Mat();
     cv.GaussianBlur(mask, den1, new cv.Size(0, 0), s1);
     cv.resize(mask, maskT, new cv.Size(tw, thh), 0, 0, cv.INTER_AREA);
@@ -575,8 +614,8 @@
   }
 
   /** Divide each colour channel by the paper colour: shadows and uneven light disappear. */
-  function removeShadow(cv, rgba) {
-    const { bgs, paperShare } = paperBackground(cv, rgba);
+  function removeShadow(cv, rgba, scale = 1) {
+    const { bgs, paperShare } = paperBackground(cv, rgba, undefined, scale);
     const chans = new cv.MatVector();
     cv.split(rgba, chans);
     const outV = new cv.MatVector();
@@ -674,20 +713,20 @@
   }
 
   /** Apply one filter to a straightened page. Input and output: RGBA ImageData-like. */
-  function applyFilter(cv, img, name) {
-    const scale = img.width / 1654; // 1.0 at A4, 200 dpi
+  function applyFilter(cv, img, name, dpi) {
+    const scale = (dpi || (200 * img.width) / 1654) / 200; // 1.0 at 200 dots per inch
     let m = cv.matFromImageData(img);
     const swap = (n) => { m.delete(); m = n; };
     switch (name) {
       case 'magic': {
-        swap(removeShadow(cv, m));
+        swap(removeShadow(cv, m, scale));
         swap(sharpen(cv, m, 1.4, scale, 1.8)); // strong, wide: undoes some focus blur
         crispText(m.data, { lo: 0.32, hi: 0.82 });
         saturate(m.data, 1.3);
         break;
       }
       case 'noshadow': {
-        swap(removeShadow(cv, m));
+        swap(removeShadow(cv, m, scale));
         const d = m.data, h = lumaHist(d);
         levels(d, percentile(h, 0.005), Math.max(percentile(h, 0.9), 220), 1);
         break;
@@ -699,14 +738,14 @@
         break;
       }
       case 'gray': {
-        swap(removeShadow(cv, m));
+        swap(removeShadow(cv, m, scale));
         swap(sharpen(cv, m, 1.4, scale, 1.8));
         crispText(m.data, { lo: 0.30, hi: 0.85 }); // before grey, so coloured areas keep their shading
         toGray(m.data);
         break;
       }
       case 'bw': {
-        swap(removeShadow(cv, m));
+        swap(removeShadow(cv, m, scale));
         const g = new cv.Mat(), sh = new cv.Mat(), big = new cv.Mat(), th = new cv.Mat();
         cv.cvtColor(m, g, cv.COLOR_RGBA2GRAY);
         const gs = sharpen(cv, g, 1.2, scale, 1.8);
@@ -744,7 +783,7 @@
   }
 
   root.ScanCore = {
-    DPI, PAGE_SIZES, FILTERS, detectPage, pageSize, warpPage, applyFilter, shrink, orderCorners,
+    DPI, PAGE_SIZES, SLIP_WIDTHS_MM, FILTERS, detectPage, pageSize, suggestSize, warpPage, applyFilter, shrink, orderCorners,
     expandCorners, modelInput, applyGrid, trimToPage, rotateImage, UVDOC_W, UVDOC_H,
     warpSpread, findSpine, cropScale, cleanPage,
   };

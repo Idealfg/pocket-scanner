@@ -21,17 +21,17 @@ function straighten(cv, p, img) {
     const spine = p.book.spine || S.findSpine(cv, spread);
     const gap = Math.round(spread.width * 0.012); // leave out the dark fold itself
     const [x0, x1] = p.book.side === 'L' ? [0, spine - gap] : [spine + gap, spread.width];
-    return { page: S.cropScale(cv, spread, x0, x1, a4.px[0], a4.px[1]), pt: a4.pt, spine };
+    return { page: S.cropScale(cv, spread, x0, x1, a4.px[0], a4.px[1]), pt: a4.pt, spine, dpi: a4.dpi };
   }
   const size = S.pageSize(p.corners, p.size);
   const page = S.warpPage(cv, img, p.flatten ? S.expandCorners(p.corners, 1.06) : p.corners, p.size, 0);
-  return { page, pt: size.pt, spine: null };
+  return { page, pt: size.pt, spine: null, dpi: size.dpi };
 }
 
-function finish(cv, page, p, pt, spine) {
+function finish(cv, page, p, pt, spine, dpi) {
   const base = S.rotateImage(cv, page, p.rotation || 0);
   const ptOut = (p.rotation || 0) % 180 ? [pt[1], pt[0]] : pt;
-  return { base, pt: ptOut, spine };
+  return { base, pt: ptOut, spine, dpi };
 }
 
 self.onmessage = async (e) => {
@@ -50,46 +50,47 @@ self.onmessage = async (e) => {
       case 'build': {
         // Photo -> straight page. With flattening and no grid yet, hand back the AI model input.
         const p = e.data;
-        const { page, pt, spine } = straighten(cv, p, asImg(p.img));
+        const { page, pt, spine, dpi } = straighten(cv, p, asImg(p.img));
         if (p.flatten && !p.grid) {
-          pending = { page, p, pt, spine };
+          pending = { page, p, pt, spine, dpi };
           const input = S.modelInput(cv, page);
           transfer.push(input.buffer);
           result = { needGrid: true, input };
           break;
         }
         const flat = p.flatten ? S.trimToPage(cv, S.applyGrid(cv, page, p.grid, page.width, page.height)) : page;
-        const r = finish(cv, flat, p, pt, spine);
-        result = { base: send(r.base), pt: r.pt, spine: r.spine };
+        const r = finish(cv, flat, p, pt, spine, dpi);
+        result = { base: send(r.base), pt: r.pt, spine: r.spine, dpi: r.dpi };
         break;
       }
       case 'buildFinish': {
         if (!pending) throw new Error('Nothing to flatten');
-        const { page, p, pt, spine } = pending; pending = null;
+        const { page, p, pt, spine, dpi } = pending; pending = null;
         const flat = S.trimToPage(cv, S.applyGrid(cv, page, e.data.grid, page.width, page.height));
-        const r = finish(cv, flat, p, pt, spine);
-        result = { base: send(r.base), pt: r.pt, spine: r.spine };
+        const r = finish(cv, flat, p, pt, spine, dpi);
+        result = { base: send(r.base), pt: r.pt, spine: r.spine, dpi: r.dpi };
         break;
       }
       case 'develop': {
         // Straight page -> optional clean-up -> filter.
         let img = asImg(e.data.img), cleaned = null, counts = null;
         if (e.data.clean) {
-          const c = S.cleanPage(cv, img, e.data.clean);
+          const c = S.cleanPage(cv, img, { ...e.data.clean, dpi: e.data.dpi });
           img = cleaned = c.img; counts = c.counts;
         }
-        const out = S.applyFilter(cv, img, e.data.filter);
+        const out = S.applyFilter(cv, img, e.data.filter, e.data.dpi);
         result = { out: send(out), counts, cleaned: cleaned ? { width: cleaned.width, height: cleaned.height, data: new Uint8ClampedArray(cleaned.data) } : null };
         if (result.cleaned) transfer.push(result.cleaned.data.buffer);
         break;
       }
       case 'filter':
-        result = send(S.applyFilter(cv, asImg(e.data.img), e.data.filter));
+        result = send(S.applyFilter(cv, asImg(e.data.img), e.data.filter, e.data.dpi));
         break;
       case 'previews': {
-        const small = S.shrink(cv, asImg(e.data.img), e.data.width);
+        const full = asImg(e.data.img), small = S.shrink(cv, full, e.data.width);
+        const dpi = e.data.dpi ? (e.data.dpi * small.width) / full.width : undefined;
         result = {};
-        for (const f of S.FILTERS) result[f] = send(S.applyFilter(cv, small, f));
+        for (const f of S.FILTERS) result[f] = send(S.applyFilter(cv, small, f, dpi));
         break;
       }
       default:

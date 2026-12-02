@@ -21,7 +21,8 @@ const server = LIVE ? null : http.createServer((req, res) => {
 }).listen(0);
 const url = LIVE || `http://localhost:${server.address().port}/`;
 
-const browser = await puppeteer.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await puppeteer.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true,
+  args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
 const page = await browser.newPage();
 await page.setViewport({ width: 390, height: 844, deviceScaleFactor: 2, isMobile: true });
 const errors = [];
@@ -30,23 +31,19 @@ page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
 const dialogs = [];
 page.on('dialog', (d) => { dialogs.push(d.message().split('\n')[0]); d.accept(); });
 
-// Fake Claude API: answer "Find marks" with one handwriting box and one signature box.
+// Fake Examplr server: answer "Find marks" with one handwriting box and one signature box.
 let claudeRequest = null;
 const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, OPTIONS' };
 await page.setRequestInterception(true);
 page.on('request', (req) => {
-  if (!req.url().startsWith('https://api.anthropic.com/')) return req.continue();
+  if (!req.url().startsWith('https://review.examplr.co.za/api/scanner/marks')) return req.continue();
   if (req.method() === 'OPTIONS') return req.respond({ status: 204, headers: cors });
   claudeRequest = { url: req.url(), headers: req.headers(), body: JSON.parse(req.postData()) };
   const marks = { marks: [
     { kind: 'handwriting', label: 'call Jan', box: { x1: 865, y1: 1395, x2: 1090, y2: 1462 } },
     { kind: 'signature', label: 'signature', box: { x1: 120, y1: 1480, x2: 400, y2: 1540 } },
   ] };
-  req.respond({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify({
-    id: 'msg_test', type: 'message', role: 'assistant', model: 'claude-haiku-5-5',
-    content: [{ type: 'text', text: JSON.stringify(marks) }],
-    stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 2100, output_tokens: 90 },
-  }) });
+  req.respond({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify(marks) });
 });
 
 const shot = (n) => page.screenshot({ path: path.join(OUT, n + '.png') });
@@ -64,7 +61,7 @@ await page.reload({ waitUntil: 'load' });
 // 1. Claude key in Settings
 await page.click('#btn-settings');
 await page.waitForSelector('#settings.active');
-await page.type('#set-key', 'sk-ant-test-key-123');
+await page.type('#set-key', 'test-password');
 await page.click('#set-save');
 await page.waitForSelector('#home.active');
 log('settings: key saved');
@@ -91,9 +88,8 @@ await page.waitForFunction(() => /marked area/.test(document.getElementById('cle
 await wait(300);
 await shot('s2-3-clean-claude');
 const b = claudeRequest && claudeRequest.body;
-log('Claude request: model=' + (b && b.model) + ' effort=' + (b && b.output_config && b.output_config.effort) +
-  ' format=' + (b && b.output_config && b.output_config.format && b.output_config.format.type) +
-  ' image=' + (b && b.messages[0].content[0].type) + ' headers=' + Object.keys(claudeRequest.headers).filter((h) => /anthropic|api-key|authorization/.test(h)).map((h) => h + (h === 'x-api-key' ? '=' + claudeRequest.headers[h].slice(0, 10) + '…' : '=' + claudeRequest.headers[h])).join(', '));
+log('Examplr request: password header=' + (claudeRequest && claudeRequest.headers['x-scanner-code']) +
+  ' size=' + (b && b.width) + 'x' + (b && b.height) + ' jpeg=' + (b && b.image.startsWith('/9j/')));
 log('after Claude: ' + await text('#clean-status'));
 
 // 5. eraser stroke
@@ -138,10 +134,33 @@ const tiles = await page.$$eval('.page-tile span', (s) => s.map((x) => x.textCon
 await shot('s2-8-home');
 log('home pages: ' + tiles.join(' | '));
 
+// 8b. a till slip: the app suggests Slip 80 mm and measures the length
+await (await page.$('#in-camera')).uploadFile(path.join(PHOTOS, 'slip-photo.jpg'));
+await page.waitForSelector('#crop.active', { timeout: 60000 }); await idle();
+log('slip size suggested: ' + await page.$eval('#size-select', (e) => e.value) + ' | ' + await text('#toast'));
+await shot('s2-9-crop-slip');
+await page.click('#crop-next');
+await page.waitForSelector('#edit.active', { timeout: 60000 }); await idle(); await wait(600);
+await shot('s2-10-slip');
+await page.click('#edit-done');
+await page.waitForSelector('#home.active');
+
+// 8c. batch camera (Chrome's fake camera): three shots, three pages
+await page.click('#btn-batch');
+await page.waitForSelector('#batch.active', { timeout: 20000 });
+await page.waitForFunction(() => document.getElementById('batch-video').videoWidth > 0, { timeout: 20000 });
+for (let i = 0; i < 3; i++) { await page.click('#batch-shoot'); await wait(400); }
+await shot('s2-11-batch');
+log('batch: ' + await text('#batch-status'));
+await page.click('#batch-done');
+await page.waitForSelector('#home.active', { timeout: 120000 }); await idle();
+await shot('s2-12-home');
+log('home after batch: ' + (await page.$$('.page-tile')).length + ' pages');
+
 // 9. reload: everything still there
 await wait(800);
 await page.reload({ waitUntil: 'load' });
-await page.waitForFunction(() => document.querySelectorAll('.page-tile').length === 3, { timeout: 20000 });
+await page.waitForFunction(() => document.querySelectorAll('.page-tile').length === 7, { timeout: 20000 });
 log('after reload: ' + (await page.$$eval('.page-tile span', (s) => s.map((x) => x.textContent))).join(' | '));
 
 // 10. PDF
