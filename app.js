@@ -2,7 +2,7 @@
 import { loadDraft, saveDraft, clearDraft } from './store.js';
 
 const $ = (id) => document.getElementById(id);
-const MAX_PHOTO = 3000; // longest side kept from a camera photo, in pixels
+const MAX_PHOTO = 4096; // longest side kept from a camera photo (iPhone 12 MP photos stay full size; canvas limit is 16.7 MP)
 const FILTER_NAMES = {
   magic: 'Magic', noshadow: 'No shadow', original: 'Original', lighten: 'Lighten', gray: 'Grey', bw: 'B&W',
 };

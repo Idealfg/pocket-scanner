@@ -354,10 +354,41 @@
     }
   }
 
+  /**
+   * Crisp text. After shadow removal paper is near white and ink is darker. Blurry photos leave
+   * letters grey with fuzzy edges. This S-curve sends half-dark pixels to solid ink and fuzzy edge
+   * pixels to white, so strokes look sharp and black. Colourful pixels (logos, photos) get a gentle
+   * curve so they keep their shading. Ink colour is kept: only the darkness of a pixel changes.
+   */
+  function crispText(d, opts) {
+    const h = lumaHist(d);
+    const ink = percentile(h, 0.008);
+    const paper = Math.max(percentile(h, 0.6), ink + 60);
+    const lo = opts.lo, hi = opts.hi, span = paper - ink;
+    const strongLut = new Float32Array(256), softLut = new Float32Array(256);
+    for (let v = 0; v < 256; v++) {
+      const t = Math.min(1, Math.max(0, (v - ink) / span));
+      const u = Math.min(1, Math.max(0, (t - lo) / (hi - lo)));
+      strongLut[v] = 255 * u * u * (3 - 2 * u); // smoothstep: keeps a soft edge, no jaggies
+      softLut[v] = 255 * Math.pow(t, 1.25);
+    }
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      const L = (r * 77 + g * 150 + b * 29) >> 8;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const w = Math.min(1, Math.max(0, (sat - 35) / 55)); // 0 = neutral ink, 1 = colourful
+      const nl = strongLut[L] * (1 - w) + softLut[L] * w;
+      if (L >= 254) { d[i] = d[i + 1] = d[i + 2] = nl; continue; }
+      // scale each channel's darkness the same way, so blue ink stays blue
+      const k = (255 - nl) / (255 - L);
+      d[i] = clamp(255 - (255 - r) * k); d[i + 1] = clamp(255 - (255 - g) * k); d[i + 2] = clamp(255 - (255 - b) * k);
+    }
+  }
+
   /** Sharpen: add back the difference from a blurred copy. */
-  function sharpen(cv, m, amount, scale) {
+  function sharpen(cv, m, amount, scale, radius = 1.2) {
     const blur = new cv.Mat(), out = new cv.Mat();
-    const sigma = Math.max(0.6, 1.2 * scale);
+    const sigma = Math.max(0.6, radius * scale);
     cv.GaussianBlur(m, blur, new cv.Size(0, 0), sigma);
     cv.addWeighted(m, 1 + amount, blur, -amount, 0, out);
     blur.delete();
@@ -372,10 +403,9 @@
     switch (name) {
       case 'magic': {
         swap(removeShadow(cv, m));
-        const d = m.data, h = lumaHist(d);
-        levels(d, percentile(h, 0.02), Math.max(percentile(h, 0.75), 200), 1.15);
-        saturate(d, 1.35);
-        swap(sharpen(cv, m, 0.6, scale));
+        swap(sharpen(cv, m, 1.4, scale, 1.8)); // strong, wide: undoes some focus blur
+        crispText(m.data, { lo: 0.32, hi: 0.82 });
+        saturate(m.data, 1.3);
         break;
       }
       case 'noshadow': {
@@ -392,27 +422,30 @@
       }
       case 'gray': {
         swap(removeShadow(cv, m));
-        const d = m.data; toGray(d);
-        const h = lumaHist(d);
-        levels(d, percentile(h, 0.02), Math.max(percentile(h, 0.75), 200), 1.2);
-        swap(sharpen(cv, m, 0.5, scale));
+        swap(sharpen(cv, m, 1.4, scale, 1.8));
+        crispText(m.data, { lo: 0.30, hi: 0.85 }); // before grey, so coloured areas keep their shading
+        toGray(m.data);
         break;
       }
       case 'bw': {
         swap(removeShadow(cv, m));
-        const g = new cv.Mat(), gb = new cv.Mat(), th = new cv.Mat();
+        const g = new cv.Mat(), sh = new cv.Mat(), big = new cv.Mat(), th = new cv.Mat();
         cv.cvtColor(m, g, cv.COLOR_RGBA2GRAY);
-        cv.GaussianBlur(g, gb, new cv.Size(3, 3), 0);
-        cv.adaptiveThreshold(gb, th, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, odd(31 * scale), 11);
-        // Only call a pixel black if it is also clearly darker than paper (stops grain on blank areas).
-        const t = th.data, n = gb.data;
+        const gs = sharpen(cv, g, 1.2, scale, 1.8);
+        // 1.5x bigger (300 dots per inch) before cutting to black and white: smooth letter edges.
+        cv.resize(gs, big, new cv.Size(Math.round(g.cols * 1.5), Math.round(g.rows * 1.5)), 0, 0, cv.INTER_CUBIC);
+        cv.adaptiveThreshold(big, th, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, odd(45 * scale), 12);
+        const h = new Uint32Array(256); for (const v of big.data) h[v]++;
+        const ink = percentile(h, 0.008), paper = Math.max(percentile(h, 0.6), ink + 60);
+        const mid = ink + (paper - ink) * 0.55;
+        const t = th.data, n = big.data;
         for (let i = 0; i < t.length; i++) {
-          if (n[i] < 110) t[i] = 0; // solid dark areas stay solid black
-          else if (t[i] === 0 && n[i] > 225) t[i] = 255;
+          if (n[i] < mid) t[i] = 0; // clearly ink
+          else if (n[i] > ink + (paper - ink) * 0.85) t[i] = 255; // clearly paper: no grain
         }
-        cv.medianBlur(th, g, 3);
-        cv.cvtColor(g, m, cv.COLOR_GRAY2RGBA);
-        free(g, gb, th);
+        cv.medianBlur(th, sh, 3);
+        cv.cvtColor(sh, m, cv.COLOR_GRAY2RGBA);
+        free(g, gs, sh, big, th);
         break;
       }
       default: break; // 'original'

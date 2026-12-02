@@ -25,6 +25,7 @@ Photos never leave the phone.
 ## Tests
 - `node test/run-core.js` – fake phone photos through detection and all filters (writes `test/out`).
 - `node test/run-pdf.js` – builds a 2-page PDF.
+- `node test/run-quality.js 4032 && python3 -I test/score-ocr.py test/out/quality` – blurry-photo text test; Tesseract scores how readable each filter makes the text.
 - `node test/e2e.mjs <app-dir> <photo.jpg> <out-dir>` – full flow in headless Chrome (needs `puppeteer-core`).
 
 Libraries: OpenCV.js 4.10.0 (Apache 2.0), pdf-lib 1.17.1 (MIT), in `vendor/`.

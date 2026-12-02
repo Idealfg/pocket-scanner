@@ -1,5 +1,5 @@
 /* Pocket Scanner – offline support. Bump VERSION on every release. */
-const VERSION = 'ps-v1';
+const VERSION = 'ps-v2';
 const FILES = [
   './', 'index.html', 'styles.css', 'app.js', 'store.js', 'pdf-build.js', 'scan-core.js', 'scan-worker.js',
   'manifest.webmanifest', 'vendor/opencv.js', 'vendor/pdf-lib.min.js',
