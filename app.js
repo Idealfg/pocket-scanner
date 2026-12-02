@@ -1056,4 +1056,22 @@ $('tip-close').onclick = () => { $('install-tip').hidden = true; pref.set('tipDo
 })();
 engineReady.catch((err) => toast('The scanner engine did not load: ' + err.message, 6000));
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.warn);
+// ---------- updates ----------
+// The version number must match VERSION in sw.js. Settings shows it, so FG can see which version runs.
+const APP_VERSION = 7;
+$('set-version').textContent = `Version ${APP_VERSION}`;
+if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  // A new version took over: reload once so the new files are used now, not on the next opening.
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    if (cropping || cleaning || batch || !$('busy').hidden) { toast('A new version is ready. It loads the next time you open the app.', 4000); return; }
+    reloading = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    // An app brought back from the background does not check by itself; ask each time it is shown.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+  }).catch(console.warn);
+}

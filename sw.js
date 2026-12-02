@@ -1,7 +1,7 @@
 /* Pocket Scanner – offline support. Bump VERSION on every release.
  * Works in any folder (/pocket-scanner/ on GitHub Pages, /scanner/ on review.examplr.co.za).
  * Only files inside this folder are cached; nothing else on the site is touched. */
-const VERSION = 'ps-v6';
+const VERSION = 'ps-v7';
 const FILES = [
   'index.html', 'styles.css', 'app.js', 'store.js', 'pdf-build.js', 'scan-core.js', 'scan-worker.js',
   'ml-worker.js', 'marks.js',
