@@ -1,3 +1,7 @@
 test/out/
 node_modules
 .DS_Store
+test/real/*.png
+test/real/*.rgba
+test/real/*.json
+test/real/*.txt
