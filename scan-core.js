@@ -664,6 +664,22 @@
     }
   }
 
+  /**
+   * Colour clean-up for Magic: a light colour cast (bluish daylight, yellow lamp) makes black print look
+   * navy or brown. Slightly coloured pixels become neutral grey/black; clearly coloured ones (blue pen,
+   * red stamp, logos) keep their colour, boosted a little.
+   */
+  function neutralizeCast(d, boost) {
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const t = Math.min(1, Math.max(0, (sat - 50) / 60));
+      const k = t * t * (3 - 2 * t) * boost;
+      const y = (r * 77 + g * 150 + b * 29) >> 8;
+      d[i] = clamp(y + (r - y) * k); d[i + 1] = clamp(y + (g - y) * k); d[i + 2] = clamp(y + (b - y) * k);
+    }
+  }
+
   function toGray(d) {
     for (let i = 0; i < d.length; i += 4) {
       const y = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
@@ -685,8 +701,14 @@
     const strongLut = new Float32Array(256), softLut = new Float32Array(256);
     for (let v = 0; v < 256; v++) {
       const t = Math.min(1, Math.max(0, (v - ink) / span));
-      const u = Math.min(1, Math.max(0, (t - lo) / (hi - lo)));
-      strongLut[v] = 255 * u * u * (3 - 2 * u); // smoothstep: keeps a soft edge, no jaggies
+      if (opts.mode === 'gamma') {
+        // Darken faint ink instead of cutting it: everything above `white` is paper (pure white),
+        // below it the darkness is raised by a power curve, so thin or faded strokes stay whole.
+        strongLut[v] = t >= opts.white ? 255 : 255 * Math.pow(t / opts.white, opts.gamma);
+      } else {
+        const u = Math.min(1, Math.max(0, (t - lo) / (hi - lo)));
+        strongLut[v] = 255 * u * u * (3 - 2 * u); // smoothstep: keeps a soft edge, no jaggies
+      }
       softLut[v] = 255 * Math.pow(t, 1.25);
     }
     for (let i = 0; i < d.length; i += 4) {
@@ -719,10 +741,13 @@
     const swap = (n) => { m.delete(); m = n; };
     switch (name) {
       case 'magic': {
+        const T = root.ScanCore.TUNE || {};
         swap(removeShadow(cv, m, scale));
-        swap(sharpen(cv, m, 1.4, scale, 1.8)); // strong, wide: undoes some focus blur
-        crispText(m.data, { lo: 0.32, hi: 0.82 });
-        saturate(m.data, 1.3);
+        // FG, 2 Dec 2026 (a real till slip): the old hard cut erased faint thermal print. Now: a gentle
+        // sharpen, then a curve that darkens faint ink and turns paper white, then black stays black.
+        swap(sharpen(cv, m, T.amount ?? 0.6, scale, T.radius ?? 1.0));
+        crispText(m.data, T.curve ?? { mode: 'gamma', white: 0.90, gamma: 1.5 });
+        if (T.neutral === false) saturate(m.data, 1.3); else neutralizeCast(m.data, 1.3);
         break;
       }
       case 'noshadow': {
@@ -739,8 +764,8 @@
       }
       case 'gray': {
         swap(removeShadow(cv, m, scale));
-        swap(sharpen(cv, m, 1.4, scale, 1.8));
-        crispText(m.data, { lo: 0.30, hi: 0.85 }); // before grey, so coloured areas keep their shading
+        swap(sharpen(cv, m, 0.6, scale, 1.0));
+        crispText(m.data, { mode: 'gamma', white: 0.90, gamma: 1.5 }); // before grey, so coloured areas keep their shading
         toGray(m.data);
         break;
       }

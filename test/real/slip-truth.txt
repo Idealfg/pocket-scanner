@@ -1,0 +1,32 @@
+GLENDAS
+Vat No:
+### EAT - IN ###
+Order Num : 53
+Tax Inv No : 2371
+Covers : 4
+STAFF : Arsene
+Table 40
+30 April 2017 15:04
+1 Cappuccino R24.00
+1 San P Sparkling 750ml R46.00
+1 Salt And Pepper Calamari R95.00
+1 Seared Salmon R110.00
+1 Fior De Latte R90.00
+2 Salmon Fish cake @R185.00 R370.00
+1 Pork belly R165.00
+1 Steak & Chips R175.00
+1 Gls Dmz Rose R55.00
+1 Gls Sophie Sauv R45.00
+1 Gls Mr P Pinot Noir R70.00
+1 Chamonix Rouge Gls R65.00
+1 Green Tea R22.00
+1 Americano Coffee R22.00
+2 Dbl Espresso @R24.00 R48.00
+1 PKT GINGER BISCUIT R40.00
+Total : R1442.00
+R177.08 Output Tax
+R1 264.92 Total Excl
+Gratuity:
+Total:
+Thank You
+Please Call Again...
